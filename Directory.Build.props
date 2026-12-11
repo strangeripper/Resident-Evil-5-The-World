@@ -1,0 +1,11 @@
+<Project>
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <Version>1.0.0</Version>
+    <Authors>Resident Evil 5 The World contributors</Authors>
+    <Product>Resident Evil 5 The World</Product>
+    <Copyright>Copyright (c) 2026 Resident Evil 5 The World contributors. MIT licence.</Copyright>
+  </PropertyGroup>
+</Project>
