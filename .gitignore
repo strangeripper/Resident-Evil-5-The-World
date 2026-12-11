@@ -1,0 +1,12 @@
+bin/
+obj/
+*.user
+.vs/
+TestResults/
+# Never commit game data, extracted resources or generated mods
+*.arc
+*.re5proj
+/work/
+/out/
+*.axis
+*.axispreset

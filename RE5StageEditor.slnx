@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/RE5Editor.App/RE5Editor.App.csproj" />
+    <Project Path="src/RE5Editor.Cli/RE5Editor.Cli.csproj" />
+    <Project Path="src/RE5Editor.Core/RE5Editor.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/RE5Editor.Tests/RE5Editor.Tests.csproj" />
+  </Folder>
+</Solution>
