@@ -252,3 +252,45 @@ Allyson Encounter Night Terror Town (Nexus 765, user download) opened from its .
 Package <work>\m25\M25 one-hit chapter 1.zip (story-health-pack, 17 maps, 700.9 MB, all BUILD VERIFIED). Install with Build > Install a Mod Package (this also tests package install). Play chapter 1 (1-1 onward): every enemy, Butcher included, should die from one hit. Report which areas did and did not. Then Build > Restore Original Archive.
 
 - 2026-12-11: M25 (story one-hit) reported passed by the user from an earlier play session (enemies died in one hit). M26 and M27 still to run.
+
+## M28 — adding enemies on a story map (s114, Chapter 1-1 Public Assembly) — PENDING
+- Build: `add-test <game>\s114.arc s114 <work>\story_add\s114 "uEm10:-1:2,uEm14:7:1" "(root)"` → 2 town Majini and 1 soldier Majini (skin 8), each a copy of the nearest town Majini with its event-table entries, 350–500 units from the player start. BUILD VERIFIED.
+- Install: copy `<work>\story_add\s114\nativePC_MT\Image\Archive\s114.arc` over the game's (or Install Build in the app, which backs up). Play Chapter 1-1 to Public Assembly.
+- Pass: the soldier-look Majini (impossible on this map unmodded) appears with the crowd and can be killed; the chapter still progresses.
+- 2026-12-13 M28 result: FAILED for copies joined to map events (not seen). M29 control (all s114 town Majini retyped to soldiers): PASSED. Execution-crowd append (s114_em00 + fix\1320): PASSED.
+
+## M30 — enemies added anywhere on a story map with the editor's own trigger (s114) — PASSED 2026-12-13
+- Build: `story-add <orig s114.arc> s114 <work>\box3\s114 "uEm23@-521,-57;uEm14:7@-516,240;uEm22@416,147"` → two scripts axis_set00/01 with 12 m boxes in Public Assembly square. BUILD VERIFIED.
+- Result (user): "IT ACTUALLY WORKED": Gatling gun Majini, soldier-look Majini and Chainsaw Majini appeared when walking up. Earlier whole-map box version: game stopped on entry (em2300.mod not loaded).
+- Still to check: playing on past the area, checkpoint reload, re-entering the area.
+
+- M31 (2026-12-13, user): 3-1 Marshlands (s200) with the area-mode script (fsm\fix, AreaHit then EnemySet): PASSED, added enemies appeared.
+
+## Manual test M32 — items and props on a story map (s119, 2-2 Train Station) — PASSED 2026-12-14
+- Build: item-add-test (8 weapons/items) then prop-add-test (5 props from other maps) on clean s119, variant (root), near start 1. Installed with the user's standing OK (backup s119.14BEB187A11A3444.arc).
+- Result (user): "works great".
+
+## Manual test M33 — does the game load a layout file the map never had? (s100) — PENDING
+- Build: `new-file-test <game>\s100.arc s100 <work>\nf100 <work>\orig2\s119.arc stage\s119\soft\s119_Item s100_Item`: the 9 items of 2-2's item file as a new file s100_Item, in a ring 250 around start 1 (1-1 Civilian Checkpoint has no item file). Installed (backup s100.6CF03F3E3E20DF72.arc).
+- Expected if new files load: first aid sprays, ammo and other items around the start.
+
+## Manual test M34 — 5-1 Underground Garden with area mode (s312) — PENDING
+- Build: `story-add <work>\o312\s312.arc s312 <work>\s312a "uEm20@-99,-300;uEm14:7@300,-400;uEm22@-500,-500"` (clean s312): new enemy file s312_em90 (hidden donor) + fsm\fix\axis_set00 (AreaHit) + plain box between the two starts. Installed (backup s312.CF3DA3C70920F8CB.arc = the user's earlier edit).
+- Expected: Executioner, soldier, Chainsaw Majini appear as the player walks from the start. Also answers whether the new enemy file is loaded.
+- M33/M34 result (user, 2026-12-14): nothing appeared on either. New layout files (s100_Item, s312_em90) are likely not loaded by the game.
+
+## Manual test M35 — items inside a prop file the map loads (s100) — PENDING
+- Build: `cross-kind-test <work>\o100\s100.arc s100 <work>\ck100 <work>\orig2\s119.arc stage\s119\soft\s119_Item s100_IDf00_Ins`: the 9 items of 2-2 copied into 1-1's prop file s100_IDf00_Ins (cSetInfoItem records with their mItemSet; XfsDocument.AddClass now accepts classes holding objects), ring 250 around start 1. Installed.
+
+## Manual test M36 — 5-1 enemies in a file named like the game's own (s312_em00) — PENDING
+- Build: `RE5_DONOR_FILE=0 RE5_DONOR_KEEP=12 story-add <work>\o312\s312.arc s312 <work>\s312c ...` : file s312_em00 (the name 5-1's switched-off scripts use; records 0-11 from s114 kept so those scripts' indices do not collide; they never run), area-mode script. Installed.
+- M35/M36 result (user, 2026-12-14): nothing on either (files confirmed installed). Items inside a prop file and a new enemy file named s312_em00 are both ignored. User decision: maps with no item / prop / enemy record or no trigger table are a lost cause; focus on the maps that work. s100 and s312 restored (s100 original, s312 the user's earlier edit).
+
+## Manual test M37 — 1.0.1 release check on four story maps — PASSED (3 of 3 reached) 2026-12-14
+- Builds in `<work>\rt\<map>\c` (story-add, then item-add-test and prop-add-test, variant (root)), installed with backups:
+  - s102 1-2 Urban District (box method): Executioner, soldier, Chainsaw Majini about 7 m ahead of the start; rocket launcher, magnum, RPG round, first aid spray and a steel container, crate and stone idol around the start.
+  - s105 2-1 Shanty Town (box method): enemies at the game's em00 group, about 20 m from the start; items and props around the start.
+  - s301 4-1 Labyrinth (area method, fsm\fix): enemies at the em02 group, about 65 m from the start; items and props around the start.
+  - s305 5-1 Progenitor Virus House (area method): enemies at the em00 group, about 40 m from the start; items and props around the start.
+- Note: "Trigger round trip: DIFFERENT" on s301/s305 is float rounding of the box size (1200.0001), not a defect.
+- Result (user, 2026-12-14): PASSED on s102 1-2, s105 2-1 and s305 5-1 Progenitor House. s301 4-1 Labyrinth not reached (the user played 4-1 Caves, s313); skipped by the user's choice.

@@ -169,6 +169,45 @@ public sealed class EnemyTemplateLibrary(string archiveDir)
 
     public List<string> Log { get; } = [];
 
+    /// <summary>
+    /// Template for the story-map enemy script (StageDocument.StorySlot): Train Station's "em01" FSM (s119 fsm\emset01),
+    /// one state that sets its list of enemies and finishes; read from the player's own game files.
+    /// </summary>
+    public byte[]? StoryScript()
+    {
+        string path = Path.Combine(archiveDir, "s119.arc");
+        if (!File.Exists(path)) return null;
+        var arc = Arc.ArcArchive.Open(path);
+        var e = arc.Entries.FirstOrDefault(x => x.Path.Equals(@"stage\s119\soft\fsm\emset01", StringComparison.OrdinalIgnoreCase) && x.TypeHash == Arc.ResourceTypes.AiFsm);
+        return e is null ? null : arc.Extract(e);
+    }
+
+    /// <summary>
+    /// Template for the area-mode story script (StageDocument area mode): The Mines' fix\killbat_2 (s107), two states:
+    /// AreaHit on a numbered box, then EnemySet + Finish; read from the player's own game files.
+    /// </summary>
+    public byte[]? StoryAreaScript()
+    {
+        string path = Path.Combine(archiveDir, "s107.arc");
+        if (!File.Exists(path)) return null;
+        var arc = Arc.ArcArchive.Open(path);
+        var e = arc.Entries.FirstOrDefault(x => x.Path.Equals(@"stage\s107\soft\fsm\fix\killbat_2", StringComparison.OrdinalIgnoreCase) && x.TypeHash == Arc.ResourceTypes.AiFsm);
+        return e is null ? null : arc.Extract(e);
+    }
+
+    /// <summary>
+    /// Template enemy layout file for story maps without one (StageDocument.EnsureStoryDonor): Public Assembly's s114_em00
+    /// (town Majini, cSetInfoEm10); only its first record is kept, which is an original record (edits only append).
+    /// </summary>
+    public byte[]? StoryLayout()
+    {
+        string path = Path.Combine(archiveDir, "s114.arc");
+        if (!File.Exists(path)) return null;
+        var arc = Arc.ArcArchive.Open(path);
+        var e = arc.Entries.FirstOrDefault(x => x.Path.Equals(@"stage\s114\soft\s114_em00", StringComparison.OrdinalIgnoreCase) && x.TypeHash == Arc.ResourceTypes.Layout);
+        return e is null ? null : arc.Extract(e);
+    }
+
     /// <summary>The set-info of a typical original <paramref name="unit"/> record of class <paramref name="info"/>, or null.</summary>
     public XfsObject? Find(string unit, string info)
     {

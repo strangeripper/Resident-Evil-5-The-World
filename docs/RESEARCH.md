@@ -209,3 +209,8 @@ MerceResource.arc holds `id\jpn\merce\merce_01_360_NOMIP_BM` … `merce_08_360_N
 
 ## BSAA medal (2026-12-11)
 MenuResource.arc `id\jpn\buki\buki06_360_NOMIP_BM` (320×320 DXT5) holds the gold BSAA "West Africa" medal in its top-left area, with shop text below and a glow on the right. TitleResource/MenuResource `tm200` hold a flat dark BSAA globe. The editor reads the medal from the player's own game at run time for the window/taskbar icon and the welcome screen (user request: BSAA emblem as the logo, without shipping game art); the .exe keeps its own original icon. Found while decoding: `DxtDecoder` used `stackalloc` inside the block loop for DXT5 alpha, which overflowed the stack on large DXT5 textures; moved out of the loop.
+
+## Plaga type on Majini (2026-12-12, field-scan, not yet tested in game)
+- `mPlagaType` exists on cSetInfoEm10-class Majini (uEm10–uEm14, uEm21, uEm23, uEm24, uEm92). Values across the 8 Mercenaries maps, all modes: uEm10 0×3433 1×1036 2×16; uEm11 0×84 1×80 2×1; uEm12 0×1409 1×260 2×47 4×58; uEm14 0×518 1×14 2×44; uEm13/uEm23/uEm24 only 0.
+- Likely meaning: which plaga (if any) bursts from the head when the Majini is hurt (0 = none). Which number is Cephalo, Duvalia or the third kind is **not known**; needs an in-game test (set every Majini on s400 to one value, play, note what comes out). Editable today as a raw field in Advanced Mode.
+

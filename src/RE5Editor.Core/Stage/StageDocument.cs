@@ -74,6 +74,8 @@ public sealed class PlacedEntity
     internal Dictionary<string, byte[]>? OriginalFields { get; set; }
     public bool SpawnsAtStart => SpawnRefs.Any(r => r.IsStart);
     internal List<SpawnReference> SpawnRefs { get; } = [];
+    /// <summary>The spawn tables (FSM files) that list this placement.</summary>
+    public IEnumerable<string> SpawnTables => SpawnRefs.Select(r => r.FsmName);
     public IEnumerable<string> References => SpawnRefs.Select(r => r.Describe());
     public string DisplayName => $"{UnitClass} [{GroupName} #{RecordIndex}]";
 }
@@ -86,6 +88,8 @@ public sealed class LayoutResource
     public required byte[] OriginalBytes { get; init; }
     /// <summary>True when the resource comes from the stage's Sub archive (sNNNSub.arc, Reunion "mercedc" data).</summary>
     public bool InSub { get; init; }
+    /// <summary>True for a resource the editor creates (not in the original archive); it is appended to the archive.</summary>
+    public bool IsNew { get; init; }
     public bool IsDirty => !Document.Serialize().AsSpan().SequenceEqual(OriginalBytes);
 }
 
@@ -210,8 +214,9 @@ public sealed class StageDocument
         {
             string rel = fsm.Entry.Path[softPrefix.Length..];
             int slash = rel.IndexOf((char)92);
-            doc.KillTriggers.AddRange(KillTrigger.Read(fsm, slash > 0 ? rel[..slash] : "(root)", doc.SpawnReferences));
+            doc.KillTriggers.AddRange(KillTrigger.Read(fsm, slash > 0 && !rel[..slash].Equals("fsm", StringComparison.OrdinalIgnoreCase) ? rel[..slash] : "(root)", doc.SpawnReferences));
         }
+        doc.FindStoryScript();
         doc.Lighting = StageLighting.Load(arc, stageId, doc.Warnings);
         // Player starts live in CoreResource.arc next to the stage archive (M11).
         string core = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(archivePath))!, PlayerStartSet.ArchiveName);
@@ -224,13 +229,70 @@ public sealed class StageDocument
         return doc;
     }
 
+    /// <summary>Adds a layout file the map did not have (IsNew) together with its records.</summary>
+    public void AddNewLayout(LayoutResource res) { Layouts.Add(res); AddEntities(res, StageId); }
+
     private void AddEntities(LayoutResource res, string stageId)
     {
         var setInfos = res.Document.Root.Field("mSetInfos");
         if (setInfos is null) return;
+        bool donorFile = IsStoryDonorFile(res.Entry.Path);
         for (int i = 0; i < setInfos.Values.Count; i++)
             if (setInfos.Values[i] is XfsObject rec && CreateEntity(res, rec, i, null) is { } ent)
-                Entities.Add(ent);
+            {
+                // Record 0 of the editor's own enemy file is the hidden record new enemies are copied from (never listed).
+                if (donorFile && i == 0) StoryDonor = ent;
+                else Entities.Add(ent);
+            }
+    }
+
+    // ---- Story maps without enemy files (2026-12-13) ----
+    // Some story maps have no enemy layout file at all (s312 Underground Garden: its emset scripts list em00/em01, which
+    // no archive holds), so there is no record to copy. The editor then adds its own file {id}_em9N (no game map uses
+    // em90..em99; all archives checked) from a template layout (s114_em00 from the player's game) holding one record,
+    // which is never listed by any script and is not shown; added enemies are copies of it, listed by the editor's script.
+    // Not yet tested in game.
+
+    /// <summary>Bytes of a story layout file to make <see cref="StoryDonor"/> from (EnemyTemplateLibrary.StoryLayout).</summary>
+    public Func<byte[]?>? StoryLayoutTemplate { get; set; }
+
+    /// <summary>The hidden record enemies are copied from on a story map without enemy files, once created or reopened.</summary>
+    public PlacedEntity? StoryDonor { get; private set; }
+
+    /// <summary>Diagnostics: file number for the editor's enemy file instead of the first free em90..em99.</summary>
+    public int? StoryDonorFileNumber { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("RE5_DONOR_FILE"), out var dn) ? dn : null; // diagnostic (5-1 tests)
+
+    private bool IsStoryDonorFile(string path) =>
+        Regex.IsMatch(path, $@"\\soft\\{Regex.Escape(StageId)}_em9\d$", RegexOptions.IgnoreCase)
+        || (StoryDonorFileNumber is { } n && path.EndsWith($@"\soft\{StageId}_em{n:00}", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Whether a donor file can be made here: a story map with no enemy record, a trigger table and the template.</summary>
+    // Off since 2026-12-14: the game ignores a layout file a map never had (M33, M34, M36), so enemies in it never appear.
+    // Kept for diagnostics only (RE5_DONOR_FILE).
+    public bool CanMakeStoryDonor => StoryDonorFileNumber is not null && StoryDonor is null && StoryLayoutTemplate is not null && HasTriggerTable
+                                     && !Entities.Any(e => e.Variant == "(root)" && e.Kind == EntityKind.Enemy && !e.IsAdded);
+
+    /// <summary>Creates the editor's enemy file with its hidden record (see above) and returns the record.</summary>
+    public PlacedEntity EnsureStoryDonor()
+    {
+        if (StoryDonor is not null) return StoryDonor;
+        var bytes = StoryLayoutTemplate?.Invoke() ?? throw new InvalidOperationException("The game's Public Assembly map (s114.arc) is needed to add enemies on this map and was not found.");
+        var doc = XfsDocument.Parse(bytes);
+        var list = doc.Root.Require("mSetInfos").Values;
+        int keep = Math.Min(list.Count, int.TryParse(Environment.GetEnvironmentVariable("RE5_DONOR_KEEP"), out var dk) ? dk : 1); // diagnostic (5-1 tests)
+        list.RemoveRange(keep, list.Count - keep);
+        var used = SpawnReferences.Where(r => r.Type == 2).Select(r => r.No0).ToHashSet();
+        int no = StoryDonorFileNumber ?? 90;
+        while (StoryDonorFileNumber is null && no < 99 && (used.Contains(no) || Layouts.Any(l => l.Entry.Path.EndsWith($"_em{no}", StringComparison.OrdinalIgnoreCase)))) no++;
+        var type = Layouts.FirstOrDefault()?.Entry.TypeHash ?? ResourceTypes.Layout;
+        var res = new LayoutResource
+        {
+            Entry = new ArcEntry { Path = $@"stage\{StageId}\soft\{StageId}_em{no:00}", TypeHash = type, CompressedSize = 0, DecompressedSize = 0, Flags = 2, Offset = 0, Index = -1 },
+            Document = doc, OriginalBytes = [], IsNew = true,
+        };
+        Layouts.Add(res);
+        AddEntities(res, StageId);
+        return StoryDonor ?? throw new InvalidOperationException("The template enemy record has no position.");
     }
 
     private PlacedEntity? CreateEntity(LayoutResource res, XfsObject rec, int index, string? duplicatedFrom)
@@ -262,6 +324,9 @@ public sealed class StageDocument
         return ent;
     }
 
+    /// <summary>Whether the enemy is in the stock list of a group that brings enemies in (FSM with mKeepEmNum).</summary>
+    public bool InSpawnGroup(PlacedEntity e) => e.SpawnRefs.Any(r => SpawnGroups.Any(g => g.Stock.Contains(r)));
+
     /// <summary>Enemies in a spawn group's stock list (disabled ones are excluded).</summary>
     public IEnumerable<PlacedEntity> StockEntities(SpawnGroup g) => Entities.Where(e => e.SpawnRefs.Any(r => g.Stock.Contains(r)));
 
@@ -270,6 +335,7 @@ public sealed class StageDocument
         string rel = fsm.Entry.Path[$@"stage\{stageId}\soft\".Length..];
         int slash = rel.IndexOf('\\');
         string variant = slash > 0 ? rel[..slash] : "(root)";
+        if (variant.Equals("fsm", StringComparison.OrdinalIgnoreCase)) variant = "(root)"; // story maps: soft\fsm\...
         string fsmName = fsm.Document.Root.GetString("mFSMName") ?? fsm.Entry.Path[(fsm.Entry.Path.LastIndexOf('\\') + 1)..];
         foreach (var param in fsm.Document.Root.Children("mFuncParamList"))
         {
@@ -306,15 +372,19 @@ public sealed class StageDocument
     /// </summary>
     private string TargetEntry(SpawnReference r)
     {
+        // FSMs sit in <layout dir>\fsm\, \fsm\fix\ or (story maps) \fsm\em_add\ (2026-12-13: s114 em_add\em14_add lists
+        // s114_em14 #0–#11; missing this left the group FSMs that bring story-map crowds in unlinked).
         string path = r.Fsm.Entry.Path;
-        string dir = path[..path.LastIndexOf('\\')];
-        if (dir.EndsWith(@"\fix", StringComparison.OrdinalIgnoreCase)) dir = dir[..^4];
-        if (dir.EndsWith(@"\fsm", StringComparison.OrdinalIgnoreCase)) dir = dir[..^4];
+        int fsmDir = path.LastIndexOf(@"\fsm\", StringComparison.OrdinalIgnoreCase);
+        string dir = fsmDir >= 0 ? path[..fsmDir] : path[..path.LastIndexOf('\\')];
         return $@"{dir}\{StageId}_em{r.No0:00}";
     }
 
     private PlacedEntity? Link(SpawnReference r, bool warn)
     {
+        // mType 2 = enemy layout (every StartEmSet/EmSetArea entry on s400, every em_add stock entry). Story-map FSMs also
+        // hold mType 3 (mNo0 40, mNo1 up to 240: not enemy records) and 20/0 entries (2026-12-13, s114 OM_KILL, 1326).
+        if (r.Type != 2) return null;
         string target = TargetEntry(r);
         var ent = Entities.FirstOrDefault(x => x.SourceEntry.Equals(target, StringComparison.OrdinalIgnoreCase) && x.RecordIndex == r.No1);
         if (ent is null) { if (warn) Warnings.Add($"{r.Fsm.Entry.Path} {r.ParamName}: no record em{r.No0:00} #{r.No1}"); return null; }
@@ -322,7 +392,293 @@ public sealed class StageDocument
         return ent;
     }
 
+    // ---- Story-map enemy scripts (2026-12-13) ----
+    // Story maps bring enemies in through their own event scripts (AI FSMs), started by trigger boxes in sXXX_fsm.
+    // In game: a record appended to a list the game sets all at once (s114 1320, execution crowd) appeared; records appended
+    // to random crowd groups or late events were never seen. A script of the editor's own with a box over the whole map
+    // stopped the game at once ("Failed open file ...\em2300.mod": the added type's model was not loaded yet when the script
+    // ran on the first frame). So each spot where enemies are added gets its own script, a copy of a one-state
+    // "EnemySet, Finish" FSM (s119 fsm\emset01, read from the player's game) listing those enemies, and a trigger box
+    // around them (task 6 / boot 3 / detect 16, like the boxes that start em01..em03 on s119): they are set when the
+    // player walks up to them, as the game's own enemies are.
+
+    public const string StoryScriptPrefix = "axis_set";
+
+    /// <summary>Half size of the trigger box around an added enemy (game units, about 1/100 m), and the reuse distance.</summary>
+    public const float StoryBoxHalf = 600, StoryBoxHeight = 1200;
+
+    /// <summary>Bytes of the template FSM for <see cref="StorySlot"/> (EnemyTemplateLibrary.StoryScript).</summary>
+    public Func<byte[]?>? StoryScriptTemplate { get; set; }
+
+    /// <summary>One editor script on a story map: the FSM, the list it sets, and the trigger box that starts it.</summary>
+    public sealed class StoryScriptInfo
+    {
+        public required LayoutResource Fsm { get; init; }
+        public required SpawnReference Slot { get; init; }
+        public XfsObject? Box { get; set; }
+        public List<object?>? BoxList { get; set; }
+        /// <summary>The trigger box as an editable area (resize with SetAreaBoxCommand; saved in projects by its Id).</summary>
+        public TriggerArea? Area { get; set; }
+        /// <summary>Area mode: an always-loaded script (fsm\fix) that checks the box itself (AreaHit); the box names no script.</summary>
+        public XfsObject? AreaHit { get; set; }
+        public string Name => Fsm.Document.Root.GetString("mFSMName") ?? "";
+        public bool Used => Slot.Container.Count > 0;
+    }
+
+    /// <summary>The trigger boxes of the editor's story-map scripts that currently start at least one added enemy.</summary>
+    public IEnumerable<TriggerArea> StoryTriggers => _storyScripts.Where(s => s.Used && s.Area is not null).Select(s => s.Area!);
+
+    /// <summary>Whether the area is the trigger box of one of the editor's story-map scripts.</summary>
+    public bool IsStoryTrigger(TriggerArea a) => _storyScripts.Any(s => s.Area == a);
+
+    /// <summary>The story trigger box an added enemy is set by, if any.</summary>
+    public TriggerArea? StoryTriggerOf(PlacedEntity e) =>
+        _storyScripts.FirstOrDefault(s => s.Used && e.SpawnRefs.Any(r => r.Fsm == s.Fsm))?.Area;
+
+    /// <summary>The editor script's name an added enemy is set by (axis_setNN), if any.</summary>
+    public string? StoryScriptOf(PlacedEntity e) => _storyScripts.FirstOrDefault(s => e.SpawnRefs.Any(r => r.Fsm == s.Fsm))?.Name;
+
+    private static TriggerArea MakeStoryArea(LayoutResource table, XfsObject box, string name, int index)
+    {
+        var s = box.Children("Shape").First();
+        var orig = TriggerArea.BoxFields.Select(f => s.Field(f)).Where(f => f is { Values: [byte[]] })
+                                        .ToDictionary(f => f!.Def.Name, f => ((byte[])f!.Values[0]!).ToArray());
+        return new TriggerArea
+        {
+            Id = $"{table.Entry.Path}#{name}", EntryPath = table.Entry.Path, Variant = "(root)", Table = table.Entry.Path[(table.Entry.Path.LastIndexOf('\\') + 1)..],
+            Index = index, TaskType = TriggerArea.TaskStartFsm, Fsms = [name], Resource = table, Shape = s, OriginalValues = orig,
+        };
+    }
+
+    private readonly List<StoryScriptInfo> _storyScripts = [];
+
+    /// <summary>Whether this FSM is one of the editor's own story-map scripts.</summary>
+    public bool IsStoryScript(LayoutResource fsm) => _storyScripts.Any(s => s.Fsm == fsm);
+
+    private void FindStoryScript()
+    {
+        foreach (var f in Fsms.Where(f => f.Document.Root.GetString("mFSMName")?.StartsWith(StoryScriptPrefix, StringComparison.Ordinal) == true))
+        {
+            string name = f.Document.Root.GetString("mFSMName")!;
+            var r = SpawnReferences.FirstOrDefault(x => x.Fsm == f);
+            if (r is null) continue;
+            var info = new StoryScriptInfo { Fsm = f, Slot = new SpawnReference { Fsm = f, ParamName = r.ParamName, Node = r.Node.DeepClone(), Container = r.Container } };
+            foreach (var t in AreaTables)
+                if (t.Document.Root.Field("mArray")?.Values.FirstOrDefault() is XfsObject arr && arr.Field("mpArray") is { } list)
+                    foreach (var o in list.Values.OfType<XfsObject>())
+                        if (o.Descendants().Any(d => d.GetString("mFSMName") == name))
+                        {
+                            info.Box = o; info.BoxList = list.Values;
+                            // Builds before 2026-12-13 could name the FSM in Arg.mFSM only, which the game ignores: repair.
+                            if (!o.Children("Arg").SelectMany(g => g.Children("mFSMList")).SelectMany(l => l.Descendants()).Any(n => n.GetString("mFSMName") == name))
+                                SetBoxFsm(o, name);
+                            var area = MakeStoryArea(t, o, name, list.Values.IndexOf(o));
+                            // Reopened from a build: the box as built is the starting size (no edit pending).
+                            info.Area = area; TriggerAreas.Add(area);
+                        }
+            if (info.Box is null && f.Document.Root.Descendants().FirstOrDefault(d => d.GetString("mParamName") is { } pn && d.Field("AreaHit") is not null) is { } ah
+                && ah.Children("AreaHit").FirstOrDefault() is { } hit && StoryBoxTable() is { } tbl)
+            {
+                var list = ((XfsObject)tbl.Document.Root.Require("mArray").Values[0]!).Require("mpArray").Values;
+                int no = (int)(hit.GetInteger("mNo") ?? -1);
+                if (no >= 0 && no < list.Count && list[no] is XfsObject o)
+                {
+                    info.Box = o; info.BoxList = list; info.AreaHit = hit;
+                    info.Area = MakeStoryArea(tbl, o, name, no); TriggerAreas.Add(info.Area);
+                }
+            }
+            _storyScripts.Add(info);
+        }
+    }
+
+    // ---- Area mode (2026-12-13) ----
+    // docs/STORY_TRIGGERS.md: a box that starts a script worked on 1-1 and 2-2, which start their own enemies that way,
+    // and did nothing on 3-1 and 5-1, which never do. There the game's own way is an always-loaded script (fsm\fix)
+    // whose first state runs AreaHit on a numbered box (task 6, number = its place in sXXX_fsm) and moves on when the
+    // player is inside (condition 16 over the script's own free flags), e.g. s107 fix\killbat_2 (area check, then
+    // EnemySet + Finish). The editor uses that form, copied from the player's s107, on maps that never start enemies
+    // from a box. Not yet tested in game.
+
+    /// <summary>Bytes of the area-check script template (EnemyTemplateLibrary.StoryAreaScript).</summary>
+    public Func<byte[]?>? StoryAreaScriptTemplate { get; set; }
+
+    /// <summary>Whether the map itself starts enemies from boxes (a box names a live script that sets enemies).</summary>
+    public bool StartsEnemiesFromBoxes
+    {
+        get
+        {
+            // Boxes that start a script when the player walks in: task 6, boot 3 (boot 5 on s200 is a tutorial prompt).
+            var named = AreaTables.SelectMany(t => t.Document.Root.Descendants())
+                                  .Where(o => o.Field("Param") is not null && o.Children("Param").Any(pr => pr.GetInteger("mTaskType") == 6 && pr.GetInteger("mBootType") == 3))
+                                  .SelectMany(o => o.Descendants()).Where(d => d.Field("mFSMList") is not null)
+                                  .SelectMany(d => d.Children("mFSMList").SelectMany(l => l.Descendants())).Select(n => n.GetString("mFSMName"))
+                                  .Where(n => !string.IsNullOrEmpty(n) && !n!.StartsWith(StoryScriptPrefix, StringComparison.Ordinal)).ToHashSet();
+            return Fsms.Any(f => named.Contains(f.Document.Root.GetString("mFSMName")) && SpawnReferences.Any(r => r.Fsm == f && r.Type == 2) && !Dormant(f));
+        }
+    }
+
+    /// <summary>A script that begins in a state with only Finish and no way out (switched off, e.g. s312 emset00).</summary>
+    private static bool Dormant(LayoutResource f)
+    {
+        var root = f.Document.Root;
+        var init = root.Children("mStateList").FirstOrDefault(s => s.GetString("mStateName") == root.GetString("mInitialStateName"));
+        return init is not null && !init.Children("mTransitionList").Any()
+               && init.Children("mActionList").All(a => a.GetString("mActionName") == "Finish");
+    }
+
+    private LayoutResource? StoryBoxTable() =>
+        AreaTables.FirstOrDefault(t => t.Entry.Path.EndsWith($@"\{StageId}_fsm", StringComparison.OrdinalIgnoreCase) && !t.InSub);
+
+    /// <summary>
+    /// The list of an editor script whose trigger box is around <paramref name="position"/> (created on first use). Pass it
+    /// as the "into" table of <see cref="DuplicateInto"/> / <see cref="ImportInto"/>. Each script sets its enemies when the
+    /// player walks into its box, which is around the enemies, like the game's own boxes (e.g. s119 em01..em03).
+    /// </summary>
+    public SpawnReference StorySlot(Vector3 position, string? scriptName = null)
+    {
+        // A project names the script each enemy was in; otherwise an enemy placed inside an existing editor box joins it.
+        var near = scriptName is not null ? _storyScripts.FirstOrDefault(s => s.Name == scriptName)
+                 : _storyScripts.FirstOrDefault(s => s.Area is { } a && a.Contains(position + new Vector3(0, 1, 0)));
+        if (near is not null) { SyncStoryBoxes(); return near.Slot; }
+        bool areaMode = !StartsEnemiesFromBoxes;
+        var bytes = areaMode
+            ? StoryAreaScriptTemplate?.Invoke() ?? throw new InvalidOperationException("The game's Mines map (s107.arc) is needed to add enemies on this map and was not found.")
+            : StoryScriptTemplate?.Invoke() ?? throw new InvalidOperationException("The game's Train Station map (s119.arc) is needed to add enemies on story maps and was not found.");
+        var fsm = XfsDocument.Parse(bytes);
+        int no = 0;
+        while (Fsms.Any(f => f.Document.Root.GetString("mFSMName") == $"{StoryScriptPrefix}{no:00}")) no++;
+        string name = scriptName ?? $"{StoryScriptPrefix}{no:00}";
+        fsm.Root.SetString("mFSMName", name);
+        var param = fsm.Root.Children("mFuncParamList").First(p => p.Field("mSetList") is not null);
+        if (areaMode && param.Field("mActType") is not null) param.SetInteger("mActType", 1); // set (the template removes)
+        var holder = param.Descendants().First(o => o.Field("mpArray") is { } f && f.Values.Any(v => v is XfsObject x && x.Field("mNo0") is not null));
+        var refs = holder.Require("mpArray").Values;
+        var node = (XfsObject)refs[0]!;
+        refs.Clear();
+        uint type = Fsms.FirstOrDefault()?.Entry.TypeHash ?? ResourceTypes.AiFsm;
+        var res = new LayoutResource
+        {
+            Entry = new ArcEntry { Path = areaMode ? $@"stage\{StageId}\soft\fsm\fix\{name}" : $@"stage\{StageId}\soft\fsm\{name}", TypeHash = type, CompressedSize = 0, DecompressedSize = 0, Flags = 2, Offset = 0, Index = -1 },
+            Document = fsm, OriginalBytes = [], IsNew = true,
+        };
+        Fsms.Add(res);
+        var info = new StoryScriptInfo { Fsm = res, Slot = new SpawnReference { Fsm = res, ParamName = param.GetString("mParamName") ?? "", Node = node, Container = refs } };
+        CreateStoryBox(info, areaMode ? null : name, position);
+        if (areaMode)
+        {
+            // AreaHit on the box (task 6, its place in the table), players as the target, the script's free flag 0.
+            var ah = fsm.Root.Children("mFuncParamList").First(p => p.Field("AreaHit") is not null);
+            info.AreaHit = ah.Children("AreaHit").First();
+            info.AreaHit.SetInteger("mTaskType", TriggerArea.TaskStartFsm);
+            ah.SetInteger("mFlagNo", 0);
+            if (ah.Field("mTargetCheckType") is not null) ah.SetInteger("mTargetCheckType", 1);
+            var targets = ah.Descendants().First(o => o.Field("mpArray") is { } f && f.Values.Any(v => v is XfsObject x && x.Field("mNo0") is not null)).Require("mpArray").Values;
+            var proto = (XfsObject)targets.First(v => v is XfsObject)!;
+            targets.Clear();
+            foreach (int p in new[] { 0, 1 })
+            {
+                var t = proto.DeepClone();
+                t.SetInteger("mType", 1); t.SetInteger("mNo0", p); t.SetInteger("mNo1", -1);
+                targets.Add(t);
+            }
+        }
+        _storyScripts.Add(info);
+        SyncStoryBoxes();
+        return info.Slot;
+    }
+
+    /// <summary>Whether the map has a trigger box table (sXXX_fsm) with a box to copy; s111 and s205 have none.</summary>
+    public bool HasTriggerTable => AreaTables.Any(t => t.Entry.Path.EndsWith($@"\{StageId}_fsm", StringComparison.OrdinalIgnoreCase) && !t.InSub
+        && t.Document.Root.Descendants().Any(d => d.Field("Box.mSetPos0") is not null));
+
+    /// <summary>Makes the box start only <paramref name="name"/>, through Arg.mFSMList (see CreateStoryBox).</summary>
+    private static void SetBoxFsm(XfsObject box, string name)
+    {
+        foreach (var n in box.Descendants().Where(d => d.Field("mFSMName") is not null)) n.SetString("mFSMName", "");
+        var arg = box.Children("Arg").First();
+        var fsmList = arg.Children("mFSMList").First();
+        var listArr = fsmList.Require("mpArray").Values;
+        if (listArr.OfType<XfsObject>().FirstOrDefault() is { } entry)
+        {
+            while (listArr.Count > 1) listArr.RemoveAt(listArr.Count - 1);
+        }
+        else
+        {
+            entry = arg.Children("mFSM").First().DeepClone();
+            listArr.Add(entry);
+        }
+        entry.SetString("mFSMName", name);
+    }
+
+    private void CreateStoryBox(StoryScriptInfo info, string? name, Vector3 at)
+    {
+        var table = AreaTables.FirstOrDefault(t => t.Entry.Path.EndsWith($@"\{StageId}_fsm", StringComparison.OrdinalIgnoreCase) && !t.InSub)
+                    ?? throw new InvalidOperationException("This map has no trigger box table, so added enemies cannot be started.");
+        var list = ((XfsObject)table.Document.Root.Require("mArray").Values[0]!).Require("mpArray").Values;
+        var boxes = list.OfType<XfsObject>().Where(o => o.Descendants().Any(d => d.Field("Box.mSetPos0") is not null)).ToList();
+        // Prefer a box that starts an FSM through its mFSMList (the form every game emset box uses).
+        bool StartsFsm(XfsObject o) => o.Descendants().Any(d => d.Field("mFSMList") is not null
+            && d.Children("mFSMList").SelectMany(l => l.Descendants()).Any(n => !string.IsNullOrEmpty(n.GetString("mFSMName"))));
+        var src = boxes.FirstOrDefault(o => StartsFsm(o) && o.Descendants().Any(d => d.GetInteger("mBootType") == 3 && d.GetInteger("mTaskType") == 6))
+                  ?? boxes.FirstOrDefault(o => o.Descendants().Any(d => d.GetInteger("mBootType") == 3 && d.GetInteger("mTaskType") == 6)) ?? boxes.FirstOrDefault()
+                  ?? throw new InvalidOperationException("This map has no trigger box to copy, so added enemies cannot be started.");
+        var box = src.DeepClone();
+        foreach (var p in box.Descendants().Where(d => d.Field("mBootType") is not null))
+        {
+            p.SetInteger("mTaskType", 6); p.SetInteger("mBootType", 3); p.SetInteger("mDetectAttr", 16);
+            if (p.Field("mSceNo") is not null) p.SetInteger("mSceNo", 99999);
+        }
+        float x0 = at.X - StoryBoxHalf, x1 = at.X + StoryBoxHalf, z0 = at.Z - StoryBoxHalf, z1 = at.Z + StoryBoxHalf, y0 = at.Y - StoryBoxHeight / 2;
+        var shape = box.Descendants().First(d => d.Field("Box.mSetPos0") is not null);
+        shape.SetVector3("Box.mSetPos0", new(x0, y0, z1)); shape.SetVector3("Box.mSetPos1", new(x1, y0, z1));
+        shape.SetVector3("Box.mSetPos2", new(x1, y0, z0)); shape.SetVector3("Box.mSetPos3", new(x0, y0, z0));
+        shape.Require("Box.mPosY").Values[0] = BitConverter.GetBytes(y0);
+        shape.Require("Box.mHeight").Values[0] = BitConverter.GetBytes(StoryBoxHeight);
+        // The FSM to start goes in Arg.mFSMList (in game, 2026-12-13: a box naming the FSM only in Arg.mFSM, copied from a
+        // s119 box whose list was empty, never started it; s114's box, copied from one with a list entry, did).
+        if (name is not null) SetBoxFsm(box, name);
+        else
+        {
+            // Area mode: a plain numbered box (names no script), like the game's areas on s200.
+            foreach (var n in box.Descendants().Where(d => d.Field("mFSMName") is not null)) n.SetString("mFSMName", "");
+            foreach (var l in box.Children("Arg").SelectMany(a => a.Children("mFSMList"))) l.Require("mpArray").Values.Clear();
+        }
+        info.Box = box; info.BoxList = list;
+        info.Area = MakeStoryArea(table, box, info.Name, list.Count);
+        TriggerAreas.Add(info.Area);
+    }
+
+    /// <summary>A script and its box are only written while the script lists at least one enemy.</summary>
+    private void SyncStoryBoxes()
+    {
+        foreach (var s in _storyScripts.Where(s => s.Box is not null && s.BoxList is not null))
+        {
+            bool present = s.BoxList!.Contains(s.Box);
+            if (s.Used && !present) s.BoxList.Add(s.Box);
+            else if (!s.Used && present) s.BoxList.Remove(s.Box);
+        }
+        // Area mode: the script names its box by its place in the table, which moves when an earlier box is left out.
+        foreach (var s in _storyScripts.Where(s => s.AreaHit is not null && s.BoxList is not null && s.Box is not null))
+            if (s.BoxList!.IndexOf(s.Box) is var i and >= 0) s.AreaHit!.SetInteger("mNo", i);
+    }
+
+    private bool UnusedStoryScript(LayoutResource l) => l.IsNew && _storyScripts.Any(s => s.Fsm == l && !s.Used);
+
     // ---- Structural edits (called by commands in RE5Editor.Core.Editing) ----
+
+    /// <summary>
+    /// True when a copy of <paramref name="source"/> would land on a record index that some table already points at.
+    /// Copies are appended to the source's layout file, so the new index is the file's record count; story maps have
+    /// table entries for records that do not exist (2026-12-13: s114 FSMs 1320, 1326, 1360_remove and OM_KILL name
+    /// s114_em00 #13–#28, past its 13 records). A copy there would be picked up by those unrelated events, so such
+    /// files are not used for copies.
+    /// </summary>
+    public bool NextIndexClaimed(PlacedEntity source)
+    {
+        int idx = source.Resource.Document.Root.Require("mSetInfos").Values.Count;
+        if (StoryDonorFileNumber is not null && source == StoryDonor) return false; // diagnostics: chosen file number
+        return SpawnReferences.Any(r => r.Type == 2 && r.No1 == idx && TargetEntry(r).Equals(source.SourceEntry, StringComparison.OrdinalIgnoreCase));
+    }
 
     /// <summary>
     /// Whether a placement can be copied: enemies (spawn records are copied too), items (cSetInfoItem) and plain
@@ -354,25 +710,38 @@ public sealed class StageDocument
     /// stage) with its class added to the file's class table. Placement fields come from the donor. Listed in <paramref name="into"/>.
     /// </summary>
     public PlacedEntity ImportInto(PlacedEntity donor, SpawnReference into, string unit, string infoClass, XfsObject foreignInfo) =>
-        DuplicateInto(donor, into, clone =>
+        DuplicateInto(donor, into, ImportTransform(donor, unit, infoClass, foreignInfo));
+
+    /// <summary>
+    /// Story maps (no start list): like <see cref="ImportInto"/>, but the copy keeps every spawn-table entry the donor has
+    /// (the map's event tables), so it is brought in, counted and removed with the donor. Undo with <see cref="RemoveAdded"/>.
+    /// </summary>
+    public PlacedEntity ImportWithTables(PlacedEntity donor, string unit, string infoClass, XfsObject foreignInfo) =>
+        DuplicateEntity(donor, ImportTransform(donor, unit, infoClass, foreignInfo));
+
+    private Action<XfsObject> ImportTransform(PlacedEntity donor, string unit, string infoClass, XfsObject foreignInfo) =>
+        clone =>
         {
             var doc = donor.Resource.Document;
-            int ci = doc.AddClass(foreignInfo.Class);
-            var info = new XfsObject(ci, foreignInfo.Class, foreignInfo.Fields.Select(f => f.Clone()).ToList());
-            if (info.Fields.Any(f => f.Values.Any(v => v is XfsObject)))
-                throw new InvalidOperationException($"{unit} records hold nested objects; they cannot be copied between maps yet.");
+            var info = Rehome(foreignInfo, doc);
             foreach (var f in info.Fields.Where(f => PlacementFields.Contains(f.Def.Name)))
                 if (donor.Info.Field(f.Def.Name) is { } d && d.Def.Type == f.Def.Type && d.Values.Count == f.Values.Count)
                     for (int i = 0; i < f.Values.Count; i++) f.Values[i] = XfsField.CloneValue(d.Values[i]);
             clone.Require("mpInfo").Values[0] = info;
             clone.SetString("mInfoClass", infoClass);
             clone.SetString("mUnitClass", unit);
-        });
+        };
+
+    /// <summary>A copy of an object from another XFS file, with its class (and those of nested objects) added to <paramref name="doc"/>'s table.</summary>
+    private static XfsObject Rehome(XfsObject o, XfsDocument doc) =>
+        new(doc.AddClass(o.Class), o.Class, o.Fields.Select(f => new XfsField(f.Def, f.Values.Select(v => v is XfsObject x ? Rehome(x, doc) : XfsField.CloneValue(v)).ToList())).ToList());
 
     private PlacedEntity DuplicateInto(PlacedEntity source, SpawnReference into, Action<XfsObject>? transform)
     {
         if (!CanDuplicate(source)) throw new InvalidOperationException($"{source.DisplayName} ({source.InfoClass}) cannot be duplicated.");
-        var template = source.SpawnRefs.FirstOrDefault() ?? throw new InvalidOperationException($"{source.DisplayName} is not in any spawn table.");
+        var template = source.SpawnRefs.FirstOrDefault();
+        int fileNo = template?.No0 ?? (int.TryParse(source.GroupName[(source.GroupName.LastIndexOf("_em", StringComparison.OrdinalIgnoreCase) + 3)..], out var n) ? n
+                     : throw new InvalidOperationException($"{source.DisplayName} is not in any spawn table."));
         var list = source.Resource.Document.Root.Require("mSetInfos").Values;
         var clone = source.Record.DeepClone();
         transform?.Invoke(clone);
@@ -381,8 +750,8 @@ public sealed class StageDocument
                   ?? throw new InvalidOperationException("Copied record has no position.");
         Entities.Add(ent);
         var node = into.Node.DeepClone();
-        node.SetInteger("mType", template.Node.GetInteger("mType") ?? 0);
-        node.SetInteger("mNo0", template.Node.GetInteger("mNo0") ?? 0);
+        node.SetInteger("mType", template?.Node.GetInteger("mType") ?? 2);
+        node.SetInteger("mNo0", fileNo);
         node.SetInteger("mNo1", ent.RecordIndex);
         into.Container.Add(node);
         var nr = new SpawnReference { Fsm = into.Fsm, ParamName = into.ParamName, Node = node, Container = into.Container };
@@ -392,11 +761,14 @@ public sealed class StageDocument
         return ent;
     }
 
-    public PlacedEntity DuplicateEntity(PlacedEntity source)
+    public PlacedEntity DuplicateEntity(PlacedEntity source) => DuplicateEntity(source, null);
+
+    private PlacedEntity DuplicateEntity(PlacedEntity source, Action<XfsObject>? transform)
     {
         if (!CanDuplicate(source)) throw new InvalidOperationException($"{source.DisplayName} ({source.InfoClass}) cannot be duplicated.");
         var list = source.Resource.Document.Root.Require("mSetInfos").Values;
         var clone = source.Record.DeepClone();
+        transform?.Invoke(clone);
         list.Add(clone);
         var ent = CreateEntity(source.Resource, clone, list.Count - 1, source.Id)
                   ?? throw new InvalidOperationException("Copied record has no position.");
@@ -652,7 +1024,15 @@ public sealed class StageDocument
     /// <summary>Fog and light settings (light link schedulers); null when the stage has none.</summary>
     public StageLighting? Lighting { get; private set; }
 
-    public IEnumerable<LayoutResource> DirtyResources => Layouts.Concat(Fsms).Concat(AreaTables).Where(l => l.IsDirty);
+    public IEnumerable<LayoutResource> DirtyResources
+    {
+        get
+        {
+            SyncStoryBoxes();
+            return Layouts.Concat(Fsms).Concat(AreaTables).Where(l => l.IsDirty && !UnusedStoryScript(l)
+                && !(l.IsNew && StoryDonor?.Resource == l && l.Document.Root.Require("mSetInfos").Values.Count <= 1));
+        }
+    }
 
     /// <summary>Enemies the kill trigger's destination state brings in (e.g. the bosses).</summary>
     public IEnumerable<PlacedEntity> SpawnedBy(KillTrigger k) => Entities.Where(e => e.SpawnRefs.Any(k.Spawns.Contains));
@@ -670,6 +1050,9 @@ public sealed class StageDocument
         var list = Archive.Entries.Select(e => dirty.TryGetValue(e.Key, out var d)
             ? ArcWriteEntry.Replace(e, d)
             : ArcWriteEntry.Preserve(Archive, e)).ToList();
+        // New resources (the story-map enemy script) go after every original entry, so no original index moves.
+        foreach (var n in DirtyResources.Where(l => l.IsNew && !l.InSub))
+            list.Add(new ArcWriteEntry { Path = n.Entry.Path, TypeHash = n.Entry.TypeHash, Flags = n.Entry.Flags, Data = dirty[n.Entry.Key] });
         return ArcWriter.Build(list);
     }
 

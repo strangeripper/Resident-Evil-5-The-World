@@ -62,6 +62,22 @@ static class Cli
                 "skin-scan" when args.Length >= 2 => SkinScan(args[1]),
                 "montage-scan" when args.Length >= 2 => MontageScan(args[1..]),
                 "field-scan" when args.Length >= 3 => FieldScan(args[1], args[2..]),
+                "spawn-refs" when args.Length >= 2 => SpawnRefs(args[1..]),
+                "add-all" when args.Length >= 3 => AddAll(args[1], args[2..]),
+                "story-kinds" when args.Length >= 2 => StoryKinds(args[1..]),
+                "cross-kind-test" when args.Length >= 7 => CrossKindTest(args[1], args[2], args[3], args[4], args[5], args[6]),
+                "arc-grep" when args.Length >= 3 => ArcGrep(args[1], args[2..]),
+                "new-file-test" when args.Length >= 7 => NewFileTest(args[1], args[2], args[3], args[4], args[5], args[6]),
+                "group-places" when args.Length >= 2 => GroupPlaces(args[1]),
+                "story-diag" when args.Length >= 4 => StoryDiag(args[1], args[2], args[3]),
+                "near-start" when args.Length >= 2 => NearStart(args[1]),
+                "fsm-starts" when args.Length >= 2 => FsmStarts(args[1..]),
+                "story-triggers" when args.Length >= 2 => StoryTriggersReport(args[1..]),
+                "fsm-actions" when args.Length >= 2 => FsmActions(args[1..]),
+                "story-add" when args.Length >= 5 => StoryAdd(args[1], args[2], args[3], args[4], args.Length > 5 ? args[5] : null),
+                "story-donors" when args.Length >= 3 => StoryDonorsDump(args[1], args[2]),
+                "box-test" when args.Length >= 6 => BoxTest(args[1], args[2], args[3], args[4], args[5]),
+                "story-retype-group" when args.Length >= 5 => StoryRetypeGroup(args[1], args[2], args[3], args[4]),
                 "build-check" when args.Length >= 3 => BuildCheck(args[1], args[2..]),
                 "story-scan" when args.Length >= 3 => StoryScan(args[1], args[2]),
                 "story-units" when args.Length >= 2 => StoryUnits(args[1]),
@@ -79,7 +95,7 @@ static class Cli
                 "start-mark-test" when args.Length >= 5 => StartMarkTest(args[1], args[2], args[3], args[4..]),
                 "start-ground" when args.Length >= 3 => StartGround(args[1], args[2]),
                 "start-id-test" when args.Length >= 5 => StartIdTest(args[1], args[2], args[3], args[4..]),
-                "add-test" when args.Length >= 5 => AddTest(args[1], args[2], args[3], args[4], args.Length > 5 ? args[5] : "merce"),
+                "add-test" when args.Length >= 5 => AddTest(args[1], args[2], args[3], args[4], args.Length > 5 ? args[5] : "merce", args.Length > 6 ? args[6] : null),
                 "skin-test" when args.Length >= 6 => SkinTest(args[1], args[2], args[3], args[4], uint.Parse(args[5]), args.Length > 6 ? int.Parse(args[6]) : 8, args.Length > 7 ? args[7] : "merce"),
                 "cluster-test" when args.Length >= 4 => ClusterTest(args[1], args[2], args[3], args.Length > 4 ? args[4] : "merce"),
                 _ => Usage(),
@@ -247,7 +263,7 @@ static class Cli
         foreach (var e in all) e.Info.Require("mMontageNo").Values[0] = BitConverter.GetBytes(skin);
         Console.WriteLine($"{all.Count} × {unit} in {variant} set to skin {skin}");
         var center = doc.PlayerStarts?.Starts.FirstOrDefault()?.Position
-                     ?? doc.Entities.First(e => e.Variant == variant && e.SpawnsAtStart).Position;
+                     ?? (doc.Entities.FirstOrDefault(e => e.Variant == variant && e.SpawnsAtStart) ?? doc.Entities.First(e => e.Variant == variant && e.Kind == EntityKind.Enemy)).Position;
         int added = 0;
         for (int i = 0; i < add; i++)
         {
@@ -272,21 +288,30 @@ static class Cli
     /// their original record on another stage). spec = "unit:skin:count,…" (skin -1 = game picks). Ring around player start 1,
     /// on the navmesh. Game Archive folder for type data: RE5_GAME_DIR\nativePC_MT\Image\Archive or the Steam default.
     /// </summary>
-    static int AddTest(string arcPath, string stageId, string outRoot, string spec, string variant)
+    static int AddTest(string arcPath, string stageId, string outRoot, string spec, string variant, string? nearGroup = null)
     {
         GuardOutput(outRoot);
         string game = Environment.GetEnvironmentVariable("RE5_GAME_DIR") ?? @"C:\Program Files (x86)\Steam\steamapps\common\Resident Evil 5";
         var lib = new RE5Editor.Core.Analysis.EnemyTemplateLibrary(Path.Combine(game, "nativePC_MT", "Image", "Archive"));
         var doc = StageDocument.Open(arcPath, stageId);
         doc.ExternalTemplate = lib.Find;
+        doc.StoryScriptTemplate = lib.StoryScript;
+        doc.StoryLayoutTemplate = lib.StoryLayout;
+        doc.StoryAreaScriptTemplate = lib.StoryAreaScript;
         var nav = OverlayMesh.FromArchive(doc.Archive, _ => { }).FirstOrDefault(o => o.Kind == OverlayKind.Navigation) is { } nm ? new NavMeshQuery(nm) : null;
-        var center = doc.PlayerStarts?.Starts.FirstOrDefault()?.Position
-                     ?? doc.Entities.First(e => e.Variant == variant && e.SpawnsAtStart).Position;
+        // Optional: ring around the members of a spawn group (FSM name or "FSM/param") instead of the player start.
+        var groupMembers = nearGroup is null ? null : doc.SpawnGroups.Where(g => g.FsmName == nearGroup || $"{g.FsmName}/{g.ParamName}" == nearGroup)
+                                                         .SelectMany(doc.StockEntities)
+                                                         .Concat(doc.Entities.Where(e => e.Kind == EntityKind.Enemy && e.GroupName == nearGroup)).ToList();
+        if (groupMembers is { Count: 0 }) { Console.Error.WriteLine($"error: no group {nearGroup}"); return 2; }
+        var center = groupMembers is not null ? groupMembers.Aggregate(System.Numerics.Vector3.Zero, (a, e) => a + e.Position) / groupMembers.Count
+                     : doc.PlayerStarts?.Starts.FirstOrDefault()?.Position
+                     ?? (doc.Entities.FirstOrDefault(e => e.Variant == variant && e.SpawnsAtStart) ?? doc.Entities.First(e => e.Variant == variant && e.Kind == EntityKind.Enemy)).Position;
         var items = spec.Split(',').Select(x => x.Split(':')).SelectMany(x => Enumerable.Repeat((Unit: x[0], Skin: int.Parse(x[1]) < 0 ? RE5Editor.Core.Editing.AddEnemyCommand.RandomSkin : uint.Parse(x[1])), int.Parse(x[2]))).ToList();
         for (int i = 0; i < items.Count; i++)
         {
             double a = 2 * Math.PI * i / items.Count;
-            float r = 350 + 150 * (i % 2);
+            float r = groupMembers is null ? 350 + 150 * (i % 2) : 150 + 100 * (i % 2);
             var t = center + new System.Numerics.Vector3((float)(r * Math.Cos(a)), 0, (float)(r * Math.Sin(a)));
             for (int k = 0; k < 12 && nav is not null && !nav.IsOnMesh(t); k++) t = center + (t - center) * 0.85f;
             if (nav?.SurfaceNear(t.X, t.Z, t.Y) is { } sy) t.Y = sy;
@@ -294,6 +319,7 @@ static class Cli
             var cmd = RE5Editor.Core.Editing.AddEnemyCommand.Create(doc, variant, items[i].Unit, items[i].Skin, t);
             cmd.Do();
             var e = cmd.Created!;
+            Console.WriteLine($"  joins {string.Join(",", e.SpawnTables.Distinct())}");
             Console.WriteLine($"  {e.Id,-40} {e.UnitClass,-8} from {(cmd.FromOtherStage ? e.OriginalUnitClass + " record + other stage" : "same type")}, skin {e.Info.GetInteger("mMontageNo")}, life {e.Info.GetInteger("mLife")}, at start {e.SpawnsAtStart}, {t}");
         }
         foreach (var l in lib.Log) Console.WriteLine("  " + l);
@@ -304,6 +330,9 @@ static class Cli
         proj.Save(pj);
         var doc2 = StageDocument.Open(arcPath, stageId);
         doc2.ExternalTemplate = lib.Find;
+        doc2.StoryScriptTemplate = lib.StoryScript;
+        doc2.StoryLayoutTemplate = lib.StoryLayout; doc2.StoryAreaScriptTemplate = lib.StoryAreaScript;
+        doc2.StoryAreaScriptTemplate = lib.StoryAreaScript;
         var problems = RE5Editor.Core.Project.EditorProject.Load(pj).ApplyTo(doc2);
         int same = 0, diff = 0;
         foreach (var e in doc.Entities.Where(e => e.IsAdded))
@@ -333,6 +362,9 @@ static class Cli
         var lib = new RE5Editor.Core.Analysis.EnemyTemplateLibrary(Path.Combine(game, "nativePC_MT", "Image", "Archive"));
         var doc = StageDocument.Open(arcPath, stageId);
         doc.ExternalTemplate = lib.Find;
+        doc.StoryScriptTemplate = lib.StoryScript;
+        doc.StoryLayoutTemplate = lib.StoryLayout;
+        doc.StoryAreaScriptTemplate = lib.StoryAreaScript;
         var nav = OverlayMesh.FromArchive(doc.Archive, _ => { }).FirstOrDefault(o => o.Kind == OverlayKind.Navigation) is { } nm ? new NavMeshQuery(nm) : null;
         var starts = doc.PlayerStarts?.Starts ?? throw new InvalidOperationException("CoreResource.arc not found next to the stage archive.");
         foreach (var v in variants)
@@ -430,6 +462,121 @@ static class Cli
         return result.Success ? 0 : 6;
     }
 
+    /// <summary>
+    /// Experiment: does the game load a layout file the map never had? Copies <paramref name="tplEntry"/> from
+    /// <paramref name="tplArc"/> into the map as <paramref name="newName"/> and puts its records in a ring around start 1.
+    /// </summary>
+    static int NewFileTest(string arcPath, string stageId, string outRoot, string tplArc, string tplEntry, string newName)
+    {
+        GuardOutput(outRoot);
+        var doc = StageDocument.Open(arcPath, stageId);
+        var c = doc.PlayerStarts?.Starts.FirstOrDefault()?.Position ?? throw new InvalidOperationException("CoreResource.arc not found next to the stage archive.");
+        var nav = OverlayMesh.FromArchive(doc.Archive, _ => { }).FirstOrDefault(o => o.Kind == OverlayKind.Navigation) is { } nm ? new NavMeshQuery(nm) : null;
+        var ta = RE5Editor.Core.Arc.ArcArchive.Open(tplArc);
+        var te = ta.Entries.First(x => x.Path.Equals(tplEntry, StringComparison.OrdinalIgnoreCase));
+        var xd = RE5Editor.Core.Xfs.XfsDocument.Parse(ta.Extract(te));
+        var list = xd.Root.Require("mSetInfos").Values;
+        int n = list.Count;
+        for (int i = 0; i < n; i++)
+        {
+            double a = 2 * Math.PI * i / n;
+            var t = c + new System.Numerics.Vector3((float)(250 * Math.Cos(a)), 0, (float)(250 * Math.Sin(a)));
+            for (int k = 0; k < 12 && nav is not null && !nav.IsOnMesh(t); k++) t = c + (t - c) * 0.85f;
+            t = nav?.SurfaceNear(t.X, t.Z, c.Y) is { } sy && MathF.Abs(sy - c.Y) < 80 ? t with { Y = sy } : t with { Y = c.Y };
+            var info = ((RE5Editor.Core.Xfs.XfsObject)list[i]!).Children("mpInfo").First();
+            info.SetVector3("mPosition", t);
+            Console.WriteLine($"  #{i} {((RE5Editor.Core.Xfs.XfsObject)list[i]!).GetString("mUnitClass")} at {t}");
+        }
+        var res = new LayoutResource
+        {
+            Entry = new RE5Editor.Core.Arc.ArcEntry { Path = $@"stage\{stageId}\soft\{newName}", TypeHash = te.TypeHash, CompressedSize = 0, DecompressedSize = 0, Flags = 2, Offset = 0, Index = -1 },
+            Document = xd, OriginalBytes = [], IsNew = true,
+        };
+        doc.AddNewLayout(res);
+        var result = RE5Editor.Core.Build.ModBuilder.Build(doc, outRoot, p => p.Contains(Path.Combine("steamapps", "common"), StringComparison.OrdinalIgnoreCase));
+        Console.Write(result.Report);
+        return result.Success ? 0 : 6;
+    }
+
+    /// <summary>Which entries of an archive contain any of the given ASCII strings (case-insensitive), and how often.</summary>
+    static int ArcGrep(string arcPath, string[] needles)
+    {
+        var arc = RE5Editor.Core.Arc.ArcArchive.Open(arcPath);
+        foreach (var e in arc.Entries)
+        {
+            var text = System.Text.Encoding.Latin1.GetString(arc.Extract(e));
+            foreach (var n in needles)
+            {
+                int c = 0, i = 0;
+                while ((i = text.IndexOf(n, i, StringComparison.OrdinalIgnoreCase)) >= 0) { c++; i += n.Length; }
+                if (c > 0) Console.WriteLine($"{e.Path} 0x{e.TypeHash:X8}: '{n}' x{c}");
+            }
+        }
+        return 0;
+    }
+
+    /// <summary>
+    /// Experiment: records of one kind in a file of another kind the map already loads (e.g. items in a prop file, for a map
+    /// with no item file). Every record of <paramref name="srcEntry"/> is copied into <paramref name="targetFile"/> (outer
+    /// record from its first record, set-info from the source) and placed in a ring around start 1.
+    /// </summary>
+    static int CrossKindTest(string arcPath, string stageId, string outRoot, string srcArc, string srcEntry, string targetFile)
+    {
+        GuardOutput(outRoot);
+        var doc = StageDocument.Open(arcPath, stageId);
+        var c = doc.PlayerStarts?.Starts.FirstOrDefault()?.Position ?? throw new InvalidOperationException("CoreResource.arc not found next to the stage archive.");
+        var nav = OverlayMesh.FromArchive(doc.Archive, _ => { }).FirstOrDefault(o => o.Kind == OverlayKind.Navigation) is { } nm ? new NavMeshQuery(nm) : null;
+        var donor = doc.Entities.First(e => e.SourceEntry.EndsWith("\\" + targetFile, StringComparison.OrdinalIgnoreCase));
+        var ta = RE5Editor.Core.Arc.ArcArchive.Open(srcArc);
+        var xd = RE5Editor.Core.Xfs.XfsDocument.Parse(ta.Extract(ta.Entries.First(x => x.Path.Equals(srcEntry, StringComparison.OrdinalIgnoreCase))));
+        var recs = xd.Root.Require("mSetInfos").Values.OfType<RE5Editor.Core.Xfs.XfsObject>().ToList();
+        for (int i = 0; i < recs.Count; i++)
+        {
+            double a = 2 * Math.PI * i / recs.Count;
+            var t = c + new System.Numerics.Vector3((float)(250 * Math.Cos(a)), 0, (float)(250 * Math.Sin(a)));
+            for (int k = 0; k < 12 && nav is not null && !nav.IsOnMesh(t); k++) t = c + (t - c) * 0.85f;
+            t = nav?.SurfaceNear(t.X, t.Z, c.Y) is { } sy && MathF.Abs(sy - c.Y) < 80 ? t with { Y = sy } : t with { Y = c.Y };
+            var r = recs[i];
+            var e = doc.ImportWithTables(donor, r.GetString("mUnitClass")!, r.GetString("mInfoClass")!, r.Children("mpInfo").First());
+            e.Position = t;
+            Console.WriteLine($"  {e.Id} {e.UnitClass} ({e.InfoClass}) at {t}");
+        }
+        var result = RE5Editor.Core.Build.ModBuilder.Build(doc, outRoot, p => p.Contains(Path.Combine("steamapps", "common"), StringComparison.OrdinalIgnoreCase));
+        Console.Write(result.Report);
+        return result.Success ? 0 : 6;
+    }
+
+    /// <summary>Story maps: what can be added of each kind (enemy, item, prop) and how the map's own records of that kind come in (file loaded at start, or a script).</summary>
+    static int StoryKinds(string[] arcs)
+    {
+        var lib = new RE5Editor.Core.Analysis.EnemyTemplateLibrary(Path.GetDirectoryName(Path.GetFullPath(arcs[0]))!);
+        string game = Environment.GetEnvironmentVariable("RE5_ARCHIVE_DIR") ?? Path.GetDirectoryName(Path.GetFullPath(arcs[0]))!;
+        lib = new RE5Editor.Core.Analysis.EnemyTemplateLibrary(game);
+        var types = new Dictionary<int, int>();
+        foreach (var arc in arcs)
+        {
+            string id = Path.GetFileNameWithoutExtension(arc);
+            StageDocument doc;
+            try { doc = StageDocument.Open(arc, id); } catch (Exception ex) { Console.WriteLine($"## {id}: {ex.Message}"); continue; }
+            if (!doc.Variants.Contains("(root)")) continue;
+            doc.ExternalTemplate = lib.Find; doc.StoryScriptTemplate = lib.StoryScript; doc.StoryLayoutTemplate = lib.StoryLayout; doc.StoryAreaScriptTemplate = lib.StoryAreaScript;
+            foreach (var r in doc.SpawnReferences) types[r.Type] = types.GetValueOrDefault(r.Type) + 1;
+            var root = doc.Entities.Where(e => e.Variant == "(root)").ToList();
+            string Files(EntityKind k) => string.Join(" ", root.Where(e => e.Kind == k).GroupBy(e => e.SourceEntry[(e.SourceEntry.LastIndexOf('\\') + 1)..]).Select(g => $"{g.Key}x{g.Count()}"));
+            var items = RE5Editor.Core.Analysis.ItemCatalog.UnitClasses(game).Count(u => RE5Editor.Core.Analysis.AddItemCommand.CanAdd(doc, "(root)", u));
+            var props = RE5Editor.Core.Analysis.PropCatalog.UnitClasses(doc).Count(u => RE5Editor.Core.Analysis.AddPropCommand.CanAdd(doc, "(root)", u));
+            var ems = RE5Editor.Core.Analysis.EnemyCatalog.UnitClasses(game).Count(u => RE5Editor.Core.Editing.AddEnemyCommand.CanAdd(doc, "(root)", u));
+            Console.WriteLine($"## {id}: boxes start enemies {doc.StartsEnemiesFromBoxes}; can add enemies {ems}, items {items}, props {props}");
+            Console.WriteLine($"   items: {Files(EntityKind.Item)}");
+            Console.WriteLine($"   props: {Files(EntityKind.Object)}");
+            Console.WriteLine($"   other: {Files(EntityKind.Other)}");
+            var refd = doc.SpawnReferences.Where(r => r.Type != 2).GroupBy(r => r.Type).Select(g => $"type {g.Key}: {g.Count()} ({string.Join(",", g.Select(r => r.No0).Distinct().Take(8))})");
+            Console.WriteLine($"   script refs other than enemies: {string.Join("; ", refd)}");
+        }
+        Console.WriteLine("ref types: " + string.Join(", ", types.OrderBy(k => k.Key).Select(k => $"{k.Key}:{k.Value}")));
+        return 0;
+    }
+
     /// <summary>In-game test M17: props (types from any map, through the Prop Catalogue command) in a ring around player start 1; "unit*N" = a row of N.</summary>
     static int PropAddTest(string arcPath, string stageId, string outRoot, string[] specs, string variant)
     {
@@ -439,6 +586,9 @@ static class Cli
         var game = Environment.GetEnvironmentVariable("RE5_ARCHIVE_DIR");
         if (game is not null) tl = new RE5Editor.Core.Analysis.EnemyTemplateLibrary(game);
         doc.ExternalTemplate = tl.Find;
+        doc.StoryScriptTemplate = tl.StoryScript;
+        doc.StoryLayoutTemplate = tl.StoryLayout;
+        doc.StoryAreaScriptTemplate = tl.StoryAreaScript;
         var nav = OverlayMesh.FromArchive(doc.Archive, _ => { }).FirstOrDefault(o => o.Kind == OverlayKind.Navigation) is { } nm ? new NavMeshQuery(nm) : null;
         var c = doc.PlayerStarts?.Starts.FirstOrDefault()?.Position ?? throw new InvalidOperationException("CoreResource.arc not found next to the stage archive.");
         System.Numerics.Vector3 Ground(System.Numerics.Vector3 t)
@@ -1082,6 +1232,9 @@ static class Cli
         var lib = new RE5Editor.Core.Analysis.EnemyTemplateLibrary(archive);
         var doc = StageDocument.Open(arcPath, stageId);
         doc.ExternalTemplate = lib.Find;
+        doc.StoryScriptTemplate = lib.StoryScript;
+        doc.StoryLayoutTemplate = lib.StoryLayout;
+        doc.StoryAreaScriptTemplate = lib.StoryAreaScript;
         var c = doc.PlayerStarts?.Starts.FirstOrDefault()?.Position ?? doc.Entities.First(e => e.Variant == "merce" && e.SpawnsAtStart).Position;
         var units = (Environment.GetEnvironmentVariable("UNITS")?.Split(',') ?? RE5Editor.Core.Analysis.EnemyTemplateLibrary.Hints.Keys.Select(k => k.Unit)
             .Where(u => u.StartsWith("uEm")).Distinct().Order(StringComparer.Ordinal).ToArray()).ToList();
@@ -1154,6 +1307,9 @@ static class Cli
         var lib = new RE5Editor.Core.Analysis.EnemyTemplateLibrary(archive);
         var doc = StageDocument.Open(arcPath, stageId);
         doc.ExternalTemplate = lib.Find;
+        doc.StoryScriptTemplate = lib.StoryScript;
+        doc.StoryLayoutTemplate = lib.StoryLayout;
+        doc.StoryAreaScriptTemplate = lib.StoryAreaScript;
         var src = StageDocument.Open(Path.Combine(archive, sourceStage + ".arc"), sourceStage);
         var r = RE5Editor.Core.Editing.EnemyLineup.Apply(doc, "merce", RE5Editor.Core.Editing.EnemyLineup.Of(src, "merce"), sourceStage);
         foreach (var l in r.Log) Console.WriteLine(l);
@@ -1170,6 +1326,9 @@ static class Cli
         proj.Save(pj);
         var doc2 = StageDocument.Open(arcPath, stageId);
         doc2.ExternalTemplate = lib.Find;
+        doc2.StoryScriptTemplate = lib.StoryScript;
+        doc2.StoryLayoutTemplate = lib.StoryLayout; doc2.StoryAreaScriptTemplate = lib.StoryAreaScript;
+        doc2.StoryAreaScriptTemplate = lib.StoryAreaScript;
         var problems = RE5Editor.Core.Project.EditorProject.Load(pj).ApplyTo(doc2);
         File.Delete(pj);
         Console.WriteLine($"Project round trip: {(Sig(doc2) == after ? "identical" : "DIFFERS")}, {problems.Count} problems{(problems.Count > 0 ? ": " + string.Join("; ", problems) : "")}");
@@ -1204,6 +1363,9 @@ static class Cli
         var lib = new RE5Editor.Core.Analysis.EnemyTemplateLibrary(archive);
         var doc = StageDocument.Open(arcPath, "s400");
         doc.ExternalTemplate = lib.Find;
+        doc.StoryScriptTemplate = lib.StoryScript;
+        doc.StoryLayoutTemplate = lib.StoryLayout;
+        doc.StoryAreaScriptTemplate = lib.StoryAreaScript;
         var nav = OverlayMesh.FromArchive(doc.Archive, _ => { }).FirstOrDefault(o => o.Kind == OverlayKind.Navigation) is { } nm ? new NavMeshQuery(nm) : null;
         var c = doc.PlayerStarts?.Starts.FirstOrDefault()?.Position ?? throw new InvalidOperationException("CoreResource.arc not found next to the stage archive.");
         System.Numerics.Vector3 Ring(int i, int n, float r)
@@ -1370,6 +1532,484 @@ static class Cli
     }
 
     /// <summary>Value counts of one set-info field per enemy unit class, over all variants of the given stages.</summary>
+    /// <summary>
+    /// Every enemy type of the game, one of each, added to every mode of each map (story maps: "(root)") near an enemy
+    /// there; then project round trip and build. Prints per map: added, refused (with reason), build result.
+    /// </summary>
+    static int AddAll(string outRoot, string[] arcPaths)
+    {
+        GuardOutput(outRoot);
+        string game = Environment.GetEnvironmentVariable("RE5_GAME_DIR") ?? @"C:\Program Files (x86)\Steam\steamapps\common\Resident Evil 5";
+        string dir = Path.Combine(game, "nativePC_MT", "Image", "Archive");
+        var lib = new RE5Editor.Core.Analysis.EnemyTemplateLibrary(dir);
+        var units = RE5Editor.Core.Analysis.EnemyCatalog.UnitClasses(dir);
+        int bad = 0;
+        foreach (var path in arcPaths)
+        {
+            string id = Path.GetFileNameWithoutExtension(path);
+            StageDocument doc;
+            try { doc = StageDocument.Open(path, id); }
+            catch (Exception ex) { Console.WriteLine($"{id}: not opened ({ex.Message})"); continue; }
+            doc.ExternalTemplate = lib.Find;
+            doc.StoryScriptTemplate = lib.StoryScript;
+            doc.StoryLayoutTemplate = lib.StoryLayout;
+            doc.StoryAreaScriptTemplate = lib.StoryAreaScript;
+            int added = 0; var refused = new SortedDictionary<string, List<string>>();
+            var variants = doc.Entities.Where(e => e.Kind == EntityKind.Enemy).Select(e => e.Variant).Distinct().ToList();
+            if (variants.Count == 0 && doc.CanMakeStoryDonor) variants.Add("(root)"); // story map without enemy files
+            foreach (var v in variants)
+            {
+                var anchorPos = doc.Entities.FirstOrDefault(e => e.Variant == v && e.Kind == EntityKind.Enemy && e.SpawnTables.Any())?.Position
+                                ?? (v == "(root)" && doc.PlayerStarts?.Starts.FirstOrDefault() is { } ps0 ? ps0.Position + new System.Numerics.Vector3(0, 0, 3000) : null);
+                if (anchorPos is not { } anchorAt) continue;
+                foreach (var u in units)
+                {
+                    if (!RE5Editor.Core.Editing.AddEnemyCommand.CanAdd(doc, v, u)) { (refused.TryGetValue("not offered", out var l) ? l : refused["not offered"] = []).Add(u); continue; }
+                    try
+                    {
+                        var cmd = RE5Editor.Core.Editing.AddEnemyCommand.Create(doc, v, u, RE5Editor.Core.Editing.AddEnemyCommand.RandomSkin, anchorAt + new System.Numerics.Vector3(100, 0, 0));
+                        cmd.Do();
+                        if (cmd.Created is null) throw new InvalidOperationException("nothing created");
+                        added++;
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+                    { var k = ex.Message.Length > 60 ? ex.Message[..60] : ex.Message; (refused.TryGetValue(k, out var l) ? l : refused[k] = []).Add(u); }
+                }
+            }
+            var proj = new RE5Editor.Core.Project.EditorProject { StageId = id, SourceArchiveSha256 = doc.ArchiveSha256 };
+            proj.CaptureFrom(doc);
+            string pj = Path.Combine(Path.GetTempPath(), $"re5_addall_{Environment.ProcessId}.axis");
+            proj.Save(pj);
+            var doc2 = StageDocument.Open(path, id);
+            doc2.ExternalTemplate = lib.Find;
+            doc2.StoryScriptTemplate = lib.StoryScript;
+            doc2.StoryLayoutTemplate = lib.StoryLayout; doc2.StoryAreaScriptTemplate = lib.StoryAreaScript;
+            doc2.StoryAreaScriptTemplate = lib.StoryAreaScript;
+            var problems = RE5Editor.Core.Project.EditorProject.Load(pj).ApplyTo(doc2);
+            File.Delete(pj);
+            int same = doc.Entities.Where(e => e.IsAdded).Count(e => doc2.Entities.FirstOrDefault(x => x.Id == e.Id) is { } e2 && e2.UnitClass == e.UnitClass && e2.SpawnTables.SequenceEqual(e.SpawnTables));
+            var result = RE5Editor.Core.Build.ModBuilder.Build(doc, Path.Combine(outRoot, id), p => p.Contains(Path.Combine("steamapps", "common"), StringComparison.OrdinalIgnoreCase));
+            if (!result.Success || problems.Count > 0 || same != added) bad++;
+            Console.WriteLine($"{id}: added {added}, round trip same {same}, problems {problems.Count}, build {(result.Success ? "VERIFIED" : "FAILED")}");
+            foreach (var (k, l) in refused) Console.WriteLine($"   refused ({k}): {string.Join(" ", l.Distinct())}");
+            foreach (var p in problems.Take(3)) Console.WriteLine("   problem: " + p);
+            if (!result.Success) Console.WriteLine(result.Report);
+        }
+        return bad == 0 ? 0 : 6;
+    }
+
+    /// <summary>Per map and mode: how many enemies are listed in which spawn tables (FSM files), and how many in none.</summary>
+    /// <summary>
+    /// In-game check (M29) of why enemies added on story maps do not appear. In the group nearest the player start:
+    /// existing record #0 becomes a soldier-look Majini (uEm14 skin 8), existing record #1 a Gatling gun Majini (uEm23), both
+    /// moved next to the start; plus two appended copies next to the start: one Gatling gun Majini, one soldier-look Majini.
+    /// Existing ones seen but copies not = appending is the problem; none seen = the edit or the type change is.
+    /// </summary>
+    /// <summary>Control test: every enemy of one layout file (e.g. s114_em14) becomes a soldier-look Majini, nothing added.</summary>
+    static int StoryRetypeGroup(string arcPath, string stageId, string outRoot, string layout)
+    {
+        GuardOutput(outRoot);
+        string game = Environment.GetEnvironmentVariable("RE5_GAME_DIR") ?? @"C:\Program Files (x86)\Steam\steamapps\common\Resident Evil 5";
+        var lib = new RE5Editor.Core.Analysis.EnemyTemplateLibrary(Path.Combine(game, "nativePC_MT", "Image", "Archive"));
+        var doc = StageDocument.Open(arcPath, stageId);
+        doc.ExternalTemplate = lib.Find;
+        doc.StoryScriptTemplate = lib.StoryScript;
+        doc.StoryLayoutTemplate = lib.StoryLayout;
+        doc.StoryAreaScriptTemplate = lib.StoryAreaScript;
+        int n = 0;
+        foreach (var e in doc.Entities.Where(e => (layout == "all" || e.GroupName == layout) && e.Kind == EntityKind.Enemy && e.UnitClass == "uEm10").ToList())
+        { doc.SetUnitClass(e, "uEm14"); e.Info.Field("mMontageNo")!.Values[0] = BitConverter.GetBytes(7u); n++; }
+        Console.WriteLine($"{n} records of {layout} -> uEm14 skin 8");
+        var result = RE5Editor.Core.Build.ModBuilder.Build(doc, outRoot, p => p.Contains(Path.Combine("steamapps", "common"), StringComparison.OrdinalIgnoreCase));
+        Console.WriteLine(result.Success ? "BUILD VERIFIED" : result.Report);
+        return result.Success ? 0 : 6;
+    }
+
+    /// <summary>Per enemy layout file: how many enemies, their closest distance to each player start, and their tables.</summary>
+    /// <summary>Per FSM: its first state's actions, and whether a trigger box (sXXX_fsm) starts it. Finds scripts that set enemies on load.</summary>
+    /// <summary>
+    /// In-game test M30: enemies that appear on a story map with no event of their own. Appends records (copies of map
+    /// records, retyped), writes a NEW AI FSM (copy of a single-state "EnemySet + Finish" FSM from another map, e.g. s119
+    /// fsm\emset01, renamed, its set list pointing at the new records), and a NEW trigger box in the map's sXXX_fsm table
+    /// that covers the whole map and starts that FSM. Spec: unit[:skin]@x,z;...  (y from the navmesh).
+    /// </summary>
+    static int BoxTest(string arcPath, string stageId, string outRoot, string templateArc, string spec)
+    {
+        GuardOutput(outRoot);
+        string game = Environment.GetEnvironmentVariable("RE5_GAME_DIR") ?? @"C:\Program Files (x86)\Steam\steamapps\common\Resident Evil 5";
+        var lib = new RE5Editor.Core.Analysis.EnemyTemplateLibrary(Path.Combine(game, "nativePC_MT", "Image", "Archive"));
+        var doc = StageDocument.Open(arcPath, stageId);
+        doc.ExternalTemplate = lib.Find;
+        doc.StoryScriptTemplate = lib.StoryScript;
+        doc.StoryLayoutTemplate = lib.StoryLayout;
+        doc.StoryAreaScriptTemplate = lib.StoryAreaScript;
+        var nav = OverlayMesh.FromArchive(doc.Archive, _ => { }).FirstOrDefault(o => o.Kind == OverlayKind.Navigation) is { } nm ? new NavMeshQuery(nm) : null;
+        // 1. records
+        var added = new List<PlacedEntity>();
+        foreach (var item in spec.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var at = item.Split('@'); var us = at[0].Split(':'); var xz = at[1].Split(',');
+            var pos = new System.Numerics.Vector3(float.Parse(xz[0], System.Globalization.CultureInfo.InvariantCulture), 0, float.Parse(xz[1], System.Globalization.CultureInfo.InvariantCulture));
+            var near = doc.Entities.Where(e => e.Kind == EntityKind.Enemy && StageDocument.CanDuplicate(e) && !doc.NextIndexClaimed(e)).ToList();
+            var src = near.Where(e => e.UnitClass == us[0]).OrderBy(e => System.Numerics.Vector2.Distance(new(e.Position.X, e.Position.Z), new(pos.X, pos.Z))).FirstOrDefault()
+                      ?? near.Where(e => lib.Find(us[0], e.InfoClass) is not null).OrderBy(e => System.Numerics.Vector2.Distance(new(e.Position.X, e.Position.Z), new(pos.X, pos.Z))).First();
+            pos.Y = src.Position.Y;
+            if (nav?.SurfaceNear(pos.X, pos.Z, pos.Y) is { } sy) pos.Y = sy;
+            var e = doc.AddUnlistedCopy(src);
+            if (e.UnitClass != us[0]) doc.SetUnitClass(e, us[0]);
+            if (us.Length > 1) e.Info.Field("mMontageNo")!.Values[0] = BitConverter.GetBytes(uint.Parse(us[1]));
+            e.Position = pos;
+            added.Add(e);
+            Console.WriteLine($"record {e.Id} {e.UnitClass} (copy of {src.Id}) at {pos}, on navmesh {nav?.IsOnMesh(pos)}");
+        }
+        // 2. new FSM from the template
+        var tarc = ArcArchive.Open(templateArc);
+        var tEntry = tarc.Entries.First(x => x.Path.EndsWith(@"\fsm\emset01", StringComparison.OrdinalIgnoreCase));
+        var fsm = RE5Editor.Core.Xfs.XfsDocument.Parse(tarc.Extract(tEntry));
+        string fsmName = "axis_set00";
+        fsm.Root.SetString("mFSMName", fsmName);
+        var holder = fsm.Root.Descendants().First(o => o.Field("mpArray") is { } f && f.Values.Any(v => v is RE5Editor.Core.Xfs.XfsObject x && x.Field("mNo0") is not null));
+        var refs = holder.Require("mpArray").Values;
+        var tmpl = (RE5Editor.Core.Xfs.XfsObject)refs[0]!;
+        refs.Clear();
+        foreach (var e in added)
+        {
+            var n = tmpl.DeepClone();
+            n.SetInteger("mType", 2);
+            n.SetInteger("mNo0", int.Parse(e.GroupName[(e.GroupName.LastIndexOf("_em", StringComparison.OrdinalIgnoreCase) + 3)..]));
+            n.SetInteger("mNo1", e.RecordIndex);
+            refs.Add(n);
+        }
+        byte[] fsmBytes = fsm.Serialize();
+        // 3. trigger box over the whole map
+        var table = doc.AreaTables.First(t => t.Entry.Path.EndsWith($@"\{stageId}_fsm", StringComparison.OrdinalIgnoreCase));
+        var list = ((RE5Editor.Core.Xfs.XfsObject)table.Document.Root.Require("mArray").Values[0]!).Require("mpArray").Values;
+        var boxSrc = list.OfType<RE5Editor.Core.Xfs.XfsObject>().First(o => o.Descendants().Any(d => d.Field("Box.mSetPos0") is not null));
+        var box = boxSrc.DeepClone();
+        var all = doc.Entities.Select(x => x.Position).ToList();
+        float x0 = all.Min(p => p.X) - 3000, x1 = all.Max(p => p.X) + 3000, z0 = all.Min(p => p.Z) - 3000, z1 = all.Max(p => p.Z) + 3000;
+        float y0 = all.Min(p => p.Y) - 3000, h = all.Max(p => p.Y) - all.Min(p => p.Y) + 6000;
+        var shape = box.Descendants().First(d => d.Field("Box.mSetPos0") is not null);
+        shape.SetVector3("Box.mSetPos0", new(x0, y0, z1)); shape.SetVector3("Box.mSetPos1", new(x1, y0, z1));
+        shape.SetVector3("Box.mSetPos2", new(x1, y0, z0)); shape.SetVector3("Box.mSetPos3", new(x0, y0, z0));
+        shape.Require("Box.mPosY").Values[0] = BitConverter.GetBytes(y0);
+        shape.Require("Box.mHeight").Values[0] = BitConverter.GetBytes(h);
+        var names = box.Descendants().Where(d => d.Field("mFSMName") is not null).ToList();
+        names[0].SetString("mFSMName", fsmName);
+        list.Add(box);
+        Console.WriteLine($"box over x {x0:F0}..{x1:F0}, z {z0:F0}..{z1:F0}, y {y0:F0}+{h:F0}; starts {fsmName} ({added.Count} refs); boot copied from '{boxSrc.Descendants().First(d => d.Field("mFSMName") is not null).GetString("mFSMName")}'");
+        // 4. write the archive: changed resources replaced, the new FSM appended
+        var changed = doc.Layouts.Concat(new[] { table }).Where(r => r.IsDirty).ToDictionary(r => r.Entry.Key, r => r.Document.Serialize());
+        var entries = doc.Archive.Entries.Select(x => changed.TryGetValue(x.Key, out var b) ? ArcWriteEntry.Replace(x, b) : ArcWriteEntry.Preserve(doc.Archive, x)).ToList();
+        var fsmType = doc.Fsms[0].Entry.TypeHash;
+        entries.Add(new ArcWriteEntry { Path = $@"stage\{stageId}\soft\fsm\{fsmName}", TypeHash = fsmType, Flags = 2, Data = fsmBytes });
+        string outArc = Path.Combine(outRoot, "nativePC_MT", "Image", "Archive", stageId + ".arc");
+        Directory.CreateDirectory(Path.GetDirectoryName(outArc)!);
+        File.WriteAllBytes(outArc, ArcWriter.Build(entries));
+        // 5. re-read
+        var check = StageDocument.Open(outArc, stageId);
+        foreach (var e in added)
+        {
+            var e2 = check.Entities.First(x => x.Id == e.Id);
+            Console.WriteLine($"reopened {e2.Id} {e2.UnitClass} tables {string.Join(",", e2.SpawnTables)}");
+        }
+        Console.WriteLine($"changed {string.Join(", ", changed.Keys)}; new {fsmName}; {check.Warnings.Count} warnings; wrote {outArc}");
+        return 0;
+    }
+
+    /// <summary>Story map: per enemy layout file, whether it is loaded at map start (listed by an fsm\fix script), copyable, next index free.</summary>
+    static int StoryDonorsDump(string arcPath, string stageId)
+    {
+        var doc = StageDocument.Open(arcPath, stageId);
+        foreach (var g in doc.Entities.Where(e => e.Kind == EntityKind.Enemy).GroupBy(e => e.GroupName))
+        {
+            var e = g.First();
+            Console.WriteLine($"{g.Key,-12} {g.Count(),3} copyable {g.Count(StageDocument.CanDuplicate),3} next index free {!doc.NextIndexClaimed(e)} classes {string.Join(",", g.Select(x => x.InfoClass).Distinct())}");
+        }
+        return 0;
+    }
+
+    /// <summary>
+    /// Story map, editor path: adds enemies with AddEnemyCommand (own script + trigger box around each spot), then project
+    /// round trip and ModBuilder. Spec: unit[:skin]@x,z;...  (y from the navmesh near the nearest enemy's height).
+    /// </summary>
+    static int StoryAdd(string arcPath, string stageId, string outRoot, string spec, string? boxSize)
+    {
+        GuardOutput(outRoot);
+        string game = Environment.GetEnvironmentVariable("RE5_GAME_DIR") ?? @"C:\Program Files (x86)\Steam\steamapps\common\Resident Evil 5";
+        var lib = new RE5Editor.Core.Analysis.EnemyTemplateLibrary(Path.Combine(game, "nativePC_MT", "Image", "Archive"));
+        var doc = StageDocument.Open(arcPath, stageId);
+        doc.ExternalTemplate = lib.Find;
+        doc.StoryScriptTemplate = lib.StoryScript;
+        doc.StoryLayoutTemplate = lib.StoryLayout;
+        doc.StoryAreaScriptTemplate = lib.StoryAreaScript;
+        if (Environment.GetEnvironmentVariable("RE5_DONOR_FILE") is { } dn) doc.StoryDonorFileNumber = int.Parse(dn);
+        var nav = OverlayMesh.FromArchive(doc.Archive, _ => { }).FirstOrDefault(o => o.Kind == OverlayKind.Navigation) is { } nm ? new NavMeshQuery(nm) : null;
+        var ci = System.Globalization.CultureInfo.InvariantCulture;
+        foreach (var item in spec.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var at = item.Split('@'); var us = at[0].Split(':'); var xz = at[1].Split(',');
+            var pos = new System.Numerics.Vector3(float.Parse(xz[0], ci), 0, float.Parse(xz[1], ci));
+            pos.Y = doc.Entities.Where(e => e.Kind == EntityKind.Enemy).OrderBy(e => System.Numerics.Vector2.Distance(new(e.Position.X, e.Position.Z), new(pos.X, pos.Z))).FirstOrDefault()?.Position.Y ?? 0;
+            if (doc.PlayerStarts?.Starts.OrderBy(p => System.Numerics.Vector2.Distance(new(p.Position.X, p.Position.Z), new(pos.X, pos.Z))).FirstOrDefault() is { } ps
+                && System.Numerics.Vector2.Distance(new(ps.Position.X, ps.Position.Z), new(pos.X, pos.Z)) < 6000) pos.Y = ps.Position.Y;
+            if (nav?.SurfaceNear(pos.X, pos.Z, pos.Y) is { } sy) pos.Y = sy;
+            if (nav is not null && !nav.IsOnMesh(pos) && nav.NearestPoint(pos) is { } np) pos = np; // walkable spot nearest the asked one
+            var cmd = RE5Editor.Core.Editing.AddEnemyCommand.Create(doc, "(root)", us[0], us.Length > 1 ? uint.Parse(us[1]) : RE5Editor.Core.Editing.AddEnemyCommand.RandomSkin, pos);
+            cmd.Do();
+            var e = cmd.Created!;
+            Console.WriteLine($"  {e.Id,-36} {e.UnitClass,-7} at ({pos.X:F0},{pos.Y:F0},{pos.Z:F0}) on navmesh {nav?.IsOnMesh(pos)} script {string.Join(",", e.SpawnTables)}");
+        }
+        if (boxSize?.Split(',') is [var bw, var bd])
+            foreach (var a in doc.StoryTriggers.ToList())
+                new SetAreaBoxCommand(a, a.Center, new(float.Parse(bw, ci), float.Parse(bd, ci)), a.FloorY, a.Height).Do();
+        foreach (var a in doc.StoryTriggers)
+            Console.WriteLine($"  trigger {a.Fsms[0]}: centre ({a.Center.X:F0},{a.Center.Y:F0}) size {a.Size.X:F0} x {a.Size.Y:F0} floor {a.FloorY:F0} height {a.Height:F0}");
+        var proj = new RE5Editor.Core.Project.EditorProject { StageId = stageId, SourceArchiveSha256 = doc.ArchiveSha256 };
+        proj.CaptureFrom(doc);
+        string pj = Path.Combine(Path.GetTempPath(), $"re5_storyadd_{Environment.ProcessId}.axis");
+        proj.Save(pj);
+        var doc2 = StageDocument.Open(arcPath, stageId);
+        doc2.ExternalTemplate = lib.Find; doc2.StoryScriptTemplate = lib.StoryScript; doc2.StoryLayoutTemplate = lib.StoryLayout; doc2.StoryAreaScriptTemplate = lib.StoryAreaScript;
+        var problems = RE5Editor.Core.Project.EditorProject.Load(pj).ApplyTo(doc2);
+        File.Delete(pj);
+        int same = doc.Entities.Where(e => e.IsAdded).Count(e => doc2.Entities.FirstOrDefault(x => x.Id == e.Id) is { } e2 && e2.UnitClass == e.UnitClass && e2.Position == e.Position && e2.SpawnTables.SequenceEqual(e.SpawnTables));
+        Console.WriteLine($"Project round trip: {same} of {doc.Entities.Count(e => e.IsAdded)} identical, {problems.Count} problems {string.Join("; ", problems)}");
+        var boxes1 = doc.StoryTriggers.Select(a => $"{a.Fsms[0]} {a.Center} {a.Size} {a.FloorY} {a.Height}").ToList();
+        var boxes2 = doc2.StoryTriggers.Select(a => $"{a.Fsms[0]} {a.Center} {a.Size} {a.FloorY} {a.Height}").ToList();
+        Console.WriteLine($"Trigger round trip: {(boxes1.SequenceEqual(boxes2) ? "identical" : "DIFFERENT " + string.Join(" | ", boxes2))}");
+        var result = RE5Editor.Core.Build.ModBuilder.Build(doc, outRoot, p => p.Contains(Path.Combine("steamapps", "common"), StringComparison.OrdinalIgnoreCase));
+        Console.Write(string.Join("\n", result.Report.Split('\n').Where(l => l.Contains("[Added]") || l.Contains("[Modified]") || l.Contains("BUILD") || l.Contains("MISMATCH") || l.Contains("WARNING") || l.Contains("!=") || l.Contains("rror"))));
+        Console.WriteLine();
+        return result.Success ? 0 : 6;
+    }
+
+    /// <summary>
+    /// Story maps: for each enemy layout file, the scripts (AI FSMs) that set its records, where each script lives
+    /// (fix, em_add, emset, root), how the script is started (trigger boxes naming it, task/boot/detect/scene), and the
+    /// path inside the script from its first state to the state that sets enemies (conditions as Property=value).
+    /// </summary>
+    static int StoryTriggersReport(string[] arcPaths)
+    {
+        foreach (var path in arcPaths)
+        {
+            StageDocument st;
+            string id = System.Text.RegularExpressions.Regex.Match(Path.GetFileNameWithoutExtension(path), @"s\d{3}").Value;
+            try { st = StageDocument.Open(path, id); } catch (Exception ex) { Console.WriteLine($"## {id}: not opened ({ex.Message})"); continue; }
+            var enemies = st.Entities.Where(e => e.Kind == EntityKind.Enemy && e.Variant == "(root)").ToList();
+            var starts = st.PlayerStarts?.Starts.Select(x => x.Position).ToList() ?? [];
+            Console.WriteLine($"## {id}  enemy files {enemies.Select(e => e.GroupName).Distinct().Count()}, records {enemies.Count}, scripts {st.Fsms.Count}, trigger tables {st.AreaTables.Count}, starts {starts.Count}");
+            foreach (var g in enemies.GroupBy(e => e.GroupName).OrderBy(g => g.Key))
+            {
+                float dist = starts.Count == 0 ? float.NaN : g.Min(e => starts.Min(sp => System.Numerics.Vector3.Distance(e.Position, sp)));
+                Console.WriteLine($"  file {g.Key}: {g.Count()} records [{string.Join(",", g.GroupBy(e => e.UnitClass).Select(u => $"{u.Key}x{u.Count()}"))}] nearest to a start {dist / 100:F0} m, set by: {string.Join(", ", g.SelectMany(e => e.SpawnTables).Distinct())}");
+            }
+            // Boxes: FSM name -> box descriptions
+            var boxes = new Dictionary<string, List<string>>();
+            foreach (var t in st.AreaTables)
+                foreach (var o in t.Document.Root.Descendants().Where(o => o.Field("Param") is not null && o.Field("Shape") is not null))
+                {
+                    var pr = o.Children("Param").FirstOrDefault();
+                    string where = t.Entry.Path[(t.Entry.Path.LastIndexOf('\\') + 1)..];
+                    var arg = o.Children("Arg").FirstOrDefault();
+                    var viaList = arg?.Children("mFSMList").SelectMany(l => l.Descendants()).Select(d => d.GetString("mFSMName")).Where(n => !string.IsNullOrEmpty(n)).ToList() ?? [];
+                    var viaOne = arg?.Children("mFSM").Select(d => d.GetString("mFSMName")).Where(n => !string.IsNullOrEmpty(n)).ToList() ?? [];
+                    string desc = $"box in {where} (task {pr?.GetInteger("mTaskType")} boot {pr?.GetInteger("mBootType")} detect {pr?.GetInteger("mDetectAttr")} sce {pr?.GetInteger("mSceNo")})";
+                    foreach (var n in viaList) (boxes.TryGetValue(n!, out var l) ? l : boxes[n!] = []).Add(desc + " list");
+                    foreach (var n in viaOne) (boxes.TryGetValue(n!, out var l) ? l : boxes[n!] = []).Add(desc + " single");
+                }
+            var allNames = st.Fsms.Select(f => f.Document.Root.GetString("mFSMName") ?? "").ToHashSet();
+            foreach (var f in st.Fsms)
+            {
+                var refs = st.SpawnReferences.Where(r => r.Fsm == f && r.Type == 2).ToList();
+                if (refs.Count == 0) continue;
+                var root = f.Document.Root;
+                string name = root.GetString("mFSMName") ?? "?";
+                string rel = f.Entry.Path[(f.Entry.Path.IndexOf(@"\soft\", StringComparison.OrdinalIgnoreCase) + 6)..];
+                string kind = rel.Contains(@"\fix\") ? "fix (always loaded)" : rel.Contains(@"\em_add\") ? "em_add (crowd group)" : rel.Contains(@"\emset\") ? "emset folder" : "fsm root";
+                var states = root.Children("mStateList").ToDictionary(x => x.GetString("mStateName") ?? "", x => x);
+                string init = root.GetString("mInitialStateName") ?? "";
+                // Path from the first state to each state that sets enemies (BFS over transitions).
+                string Cond(XfsObject c)
+                {
+                    var ps = c.Children("mParameterList").ToList();
+                    string? prop = ps.Select(x => x.GetString("mPropertyName")).FirstOrDefault(x => !string.IsNullOrEmpty(x));
+                    var k = ps.Select(x => x.GetInteger("mConstS32")).FirstOrDefault(x => x is not null);
+                    return prop is not null ? $"{prop}={k}" : $"cond{c.GetInteger("mCondition")}";
+                }
+                var prev = new Dictionary<string, (string From, string Via)>();
+                var q = new Queue<string>(); q.Enqueue(init); prev[init] = ("", "");
+                while (q.Count > 0)
+                {
+                    var cur = q.Dequeue();
+                    if (!states.TryGetValue(cur, out var so)) continue;
+                    foreach (var tr in so.Children("mTransitionList"))
+                    {
+                        string dst = tr.GetString("mDestinationStateName") ?? "";
+                        if (prev.ContainsKey(dst)) continue;
+                        prev[dst] = (cur, string.Join("&", tr.Children("mConditionList").Select(Cond)));
+                        q.Enqueue(dst);
+                    }
+                }
+                var setStates = states.Where(kv => kv.Value.Children("mActionList").Any(a => (a.GetString("mActionName") ?? "").Contains("Set", StringComparison.OrdinalIgnoreCase)
+                                                                                        || (a.GetString("mActionName") ?? "").Contains("Em", StringComparison.Ordinal))).Select(kv => kv.Key).ToList();
+                string PathTo(string s0)
+                {
+                    if (!prev.ContainsKey(s0)) return "(unreachable from first state)";
+                    var parts = new List<string>();
+                    for (var c = s0; c != init && prev.TryGetValue(c, out var pv); c = pv.From) parts.Insert(0, $"--{pv.Via}--> {c}");
+                    return init + " " + string.Join(" ", parts);
+                }
+                var initActs = states.TryGetValue(init, out var io) ? io.Children("mActionList").Select(a => a.GetString("mActionName")).ToList() : [];
+                var group = root.Descendants().FirstOrDefault(d => d.Field("mKeepEmNum") is not null);
+                string files = string.Join(", ", refs.GroupBy(r => r.No0).Select(gr => $"em{gr.Key:00}x{gr.Count()}"));
+                Console.WriteLine($"  script {name} [{kind}] {rel}: lists {files}; {states.Count} states; first state '{init}' actions [{string.Join(",", initActs)}]");
+                Console.WriteLine($"    started by: {(boxes.TryGetValue(name, out var bl) ? string.Join("; ", bl.Distinct()) : "no trigger box")}{(allNames.Contains(name) ? "" : " (name not unique?)")}");
+                if (group is not null)
+                    Console.WriteLine($"    crowd group: keep {group.GetInteger("mKeepEmNum")} add {group.GetInteger("mAddEmNum")} min {group.GetInteger("mMinEmNum")} random {group.Field("mIsRandom")?.Values.FirstOrDefault() is byte[] rb && rb.Length > 0 && rb[0] != 0}");
+                foreach (var ss in setStates.Take(6))
+                    Console.WriteLine($"    sets in '{ss}' [{string.Join(",", states[ss].Children("mActionList").Select(a => a.GetString("mActionName")))}]: {PathTo(ss)}");
+            }
+        }
+        return 0;
+    }
+
+    /// <summary>All story maps: action names and condition kinds used by scripts that list enemies; which scripts are
+    /// named by string fields of other scripts (started by another script).</summary>
+    static int FsmActions(string[] arcPaths)
+    {
+        var acts = new Dictionary<string, int>(); var conds = new Dictionary<string, int>(); var startedBy = new Dictionary<string, int>();
+        foreach (var path in arcPaths)
+        {
+            StageDocument st;
+            string id = System.Text.RegularExpressions.Regex.Match(Path.GetFileNameWithoutExtension(path), @"s\d{3}").Value;
+            try { st = StageDocument.Open(path, id); } catch { continue; }
+            var names = st.Fsms.ToDictionary(f => f, f => f.Document.Root.GetString("mFSMName") ?? "");
+            foreach (var f in st.Fsms.Where(f => st.SpawnReferences.Any(r => r.Fsm == f && r.Type == 2)))
+            {
+                foreach (var a in f.Document.Root.Descendants().Where(d => d.Field("mActionName") is not null))
+                { var n = a.GetString("mActionName") ?? ""; acts[n] = acts.GetValueOrDefault(n) + 1; }
+                foreach (var c in f.Document.Root.Descendants().Where(d => d.Field("mConditionName") is not null))
+                {
+                    var prop = c.Children("mParameterList").Select(x => x.GetString("mPropertyName")).FirstOrDefault(x => !string.IsNullOrEmpty(x));
+                    var k = $"cond{c.GetInteger("mCondition")}{(prop is null ? "" : ":" + prop)}"; conds[k] = conds.GetValueOrDefault(k) + 1;
+                }
+                // Other scripts whose string fields name this one.
+                string me = names[f];
+                var by = st.Fsms.Where(o => o != f && o.Document.Root.Descendants().Any(d => d.Fields.Any(fl => fl.Values is [byte[] b] && b.Length > 0 && System.Text.Encoding.ASCII.GetString(b).TrimEnd('\0') == me))).Select(o => names[o]).ToList();
+                if (by.Count > 0) { Console.WriteLine($"{id} {me} named by {string.Join(",", by)}"); }
+            }
+        }
+        Console.WriteLine("ACTIONS " + string.Join(", ", acts.OrderByDescending(k => k.Value).Select(k => $"{k.Key} {k.Value}")));
+        Console.WriteLine("CONDITIONS " + string.Join(", ", conds.OrderByDescending(k => k.Value).Select(k => $"{k.Key} {k.Value}")));
+        return 0;
+    }
+
+    static int FsmStarts(string[] arcPaths)
+    {
+        foreach (var path in arcPaths)
+        {
+            var st = StageDocument.Open(path, Path.GetFileNameWithoutExtension(path));
+            var booted = st.AreaTables.SelectMany(t => t.Document.Root.Descendants()).Where(o => o.Field("mFSMName") is not null)
+                           .Select(o => o.GetString("mFSMName")).Where(n => !string.IsNullOrEmpty(n)).ToHashSet();
+            foreach (var f in st.Fsms)
+            {
+                var root = f.Document.Root;
+                string name = root.GetString("mFSMName") ?? "?", init = root.GetString("mInitialStateName") ?? "";
+                var state = root.Children("mStateList").FirstOrDefault(s => s.GetString("mStateName") == init);
+                var acts = state?.Children("mActionList").Select(a => a.GetString("mActionName")).ToList() ?? [];
+                int trans = state?.Children("mTransitionList").Count() ?? 0;
+                bool sets = root.Children("mFuncParamList").Any(p => p.Field("mSetList") is not null);
+                if (!sets && !acts.Contains("EnemySet")) continue;
+                Console.WriteLine($"{Path.GetFileNameWithoutExtension(path)} {f.Entry.Path[(f.Entry.Path.IndexOf(@"\fsm\") + 5)..],-30} name {name,-16} init {init}: [{string.Join(",", acts)}] {trans} transitions, boxed {booted.Contains(name)}");
+            }
+        }
+        return 0;
+    }
+
+    static int NearStart(string arcPath)
+    {
+        var st = StageDocument.Open(arcPath, Path.GetFileNameWithoutExtension(arcPath));
+        var starts = st.PlayerStarts?.Starts.Select(s => s.Position).ToList() ?? [];
+        Console.WriteLine("starts: " + string.Join(" ", starts.Select(p => $"({p.X:F0},{p.Y:F0},{p.Z:F0})")));
+        foreach (var f in st.Entities.Where(e => e.Kind == EntityKind.Enemy).GroupBy(e => e.GroupName).OrderBy(g => g.Key))
+        {
+            var c = f.Aggregate(System.Numerics.Vector3.Zero, (a, e) => a + e.Position) / f.Count();
+            Console.WriteLine($"{f.Key,-12} {f.Count(),3} {string.Join(",", f.Select(e => e.UnitClass).Distinct()),-14} centre ({c.X:F0},{c.Y:F0},{c.Z:F0}) " +
+                $"dist {string.Join("/", starts.Select(s => f.Min(e => System.Numerics.Vector3.Distance(e.Position, s)).ToString("F0")))} tables {string.Join(",", f.SelectMany(e => e.SpawnTables).Distinct())}");
+        }
+        return 0;
+    }
+
+    static int StoryDiag(string arcPath, string stageId, string outRoot)
+    {
+        GuardOutput(outRoot);
+        string game = Environment.GetEnvironmentVariable("RE5_GAME_DIR") ?? @"C:\Program Files (x86)\Steam\steamapps\common\Resident Evil 5";
+        var lib = new RE5Editor.Core.Analysis.EnemyTemplateLibrary(Path.Combine(game, "nativePC_MT", "Image", "Archive"));
+        var doc = StageDocument.Open(arcPath, stageId);
+        doc.ExternalTemplate = lib.Find;
+        doc.StoryScriptTemplate = lib.StoryScript;
+        doc.StoryLayoutTemplate = lib.StoryLayout;
+        doc.StoryAreaScriptTemplate = lib.StoryAreaScript;
+        var start = doc.PlayerStarts?.Starts.FirstOrDefault()?.Position ?? throw new InvalidOperationException("no player start");
+        var g = doc.SpawnGroups.Select(g => (g, m: doc.StockEntities(g).ToList())).Where(x => x.m.Count >= 2)
+                   .OrderBy(x => x.m.Min(e => System.Numerics.Vector3.Distance(e.Position, start))).First();
+        Console.WriteLine($"group {g.g.FsmName}/{g.g.ParamName}, {g.m.Count} members");
+        var nav = OverlayMesh.FromArchive(doc.Archive, _ => { }).FirstOrDefault(o => o.Kind == OverlayKind.Navigation) is { } nm ? new NavMeshQuery(nm) : null;
+        System.Numerics.Vector3 Spot(float dx, float dz)
+        {
+            var t = start + new System.Numerics.Vector3(dx, 0, dz);
+            if (nav?.SurfaceNear(t.X, t.Z, t.Y) is { } sy) t.Y = sy;
+            return t;
+        }
+        var ordered = g.m.OrderBy(e => System.Numerics.Vector3.Distance(e.Position, start)).ToList();
+        var a = ordered[0]; var b = ordered[1];
+        doc.SetUnitClass(a, "uEm14"); a.Info.Field("mMontageNo")!.Values[0] = BitConverter.GetBytes(7u); a.Position = Spot(200, 0);
+        doc.SetUnitClass(b, "uEm23"); b.Position = Spot(-200, 0);
+        Console.WriteLine($"existing {a.Id} -> uEm14 skin 8 at {a.Position}; existing {b.Id} -> uEm23 at {b.Position}");
+        foreach (var (u, skin, p) in new[] { ("uEm23", RE5Editor.Core.Editing.AddEnemyCommand.RandomSkin, Spot(0, 200)), ("uEm14", 7u, Spot(0, -200)) })
+        {
+            var cmd = RE5Editor.Core.Editing.AddEnemyCommand.Create(doc, "(root)", u, skin, p);
+            cmd.Do();
+            Console.WriteLine($"added {cmd.Created!.Id} {u} at {p}, tables {string.Join(",", cmd.Created.SpawnTables.Distinct())}");
+        }
+        var result = RE5Editor.Core.Build.ModBuilder.Build(doc, outRoot, p => p.Contains(Path.Combine("steamapps", "common"), StringComparison.OrdinalIgnoreCase));
+        Console.WriteLine(result.Success ? "BUILD VERIFIED" : result.Report);
+        return result.Success ? 0 : 6;
+    }
+
+    /// <summary>Per spawn group of a map: its members, where they stand on average, and how far that is from the first player start.</summary>
+    static int GroupPlaces(string arcPath)
+    {
+        var st = StageDocument.Open(arcPath, Path.GetFileNameWithoutExtension(arcPath));
+        var start = st.PlayerStarts?.Starts.FirstOrDefault()?.Position;
+        Console.WriteLine($"player start {start}");
+        foreach (var g in st.SpawnGroups)
+        {
+            var m = st.StockEntities(g).ToList();
+            if (m.Count == 0) continue;
+            var c = m.Aggregate(System.Numerics.Vector3.Zero, (a, e) => a + e.Position) / m.Count;
+            Console.WriteLine($"{g.FsmName,-16} {g.ParamName,-16} {m.Count,3} enemies ({string.Join(",", m.Select(e => e.UnitClass).Distinct())}) files {string.Join(",", m.Select(e => e.GroupName).Distinct())} centre {c} dist {(start is { } s0 ? System.Numerics.Vector3.Distance(s0, c) : -1):F0}");
+        }
+        return 0;
+    }
+
+    static int SpawnRefs(string[] arcPaths)
+    {
+        foreach (var path in arcPaths)
+        {
+            var st = StageDocument.Open(path, Path.GetFileNameWithoutExtension(path));
+            foreach (var v in st.Entities.Where(e => e.Kind == EntityKind.Enemy).GroupBy(e => e.Variant))
+            {
+                int none = v.Count(e => !e.SpawnTables.Any()), grouped = v.Count(st.InSpawnGroup);
+                var by = v.SelectMany(e => e.SpawnTables.Distinct()).GroupBy(x => x).OrderByDescending(g => g.Count());
+                Console.WriteLine($"{Path.GetFileNameWithoutExtension(path)} {(v.Key.Length == 0 ? "(root)" : v.Key)}: {v.Count()} enemies, {none} in no table, {grouped} in a spawn group; " +
+                                  string.Join("  ", by.Select(g => $"{g.Key}×{g.Count()}")));
+            }
+        }
+        return 0;
+    }
+
     static int FieldScan(string field, string[] arcPaths)
     {
         var counts = new SortedDictionary<string, SortedDictionary<string, int>>(StringComparer.OrdinalIgnoreCase);

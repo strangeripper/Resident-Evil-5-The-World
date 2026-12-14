@@ -20,11 +20,12 @@ public sealed class ArcIntegrityReport
     public int Count(EntryComparison c) => Entries.Count(e => e.Result == c);
 
     /// <summary>True when no entry differs other than those in <paramref name="expectedModified"/>.</summary>
+    /// <summary>Entries named in <paramref name="expectedModified"/> may also be new ones (added after every original entry).</summary>
     public bool OnlyExpectedChanges(IReadOnlySet<string> expectedModified) =>
         OrderPreserved &&
         Entries.All(e => e.Result is EntryComparison.Identical or EntryComparison.PayloadIdenticalRecompressed
-                         || (e.Result == EntryComparison.Modified && expectedModified.Contains(e.Key)))
-        && expectedModified.All(k => Entries.Any(e => e.Key == k && e.Result == EntryComparison.Modified));
+                         || (e.Result is EntryComparison.Modified or EntryComparison.Added && expectedModified.Contains(e.Key)))
+        && expectedModified.All(k => Entries.Any(e => e.Key == k && e.Result is EntryComparison.Modified or EntryComparison.Added));
 
     public string ToText()
     {
@@ -85,8 +86,9 @@ public static class ArcIntegrity
         }
         foreach (var k in bByKey.Keys) diffs.Add(new(k, EntryComparison.Added, ""));
 
-        bool order = a.Entries.Count == b.Entries.Count &&
-                     a.Entries.Select(e => e.Key).SequenceEqual(b.Entries.Select(e => e.Key));
+        // Order: the original entries come first, in their order; added entries may only follow them.
+        bool order = a.Entries.Count <= b.Entries.Count &&
+                     a.Entries.Select(e => e.Key).SequenceEqual(b.Entries.Take(a.Entries.Count).Select(e => e.Key));
         return new ArcIntegrityReport
         {
             OriginalSha256 = Sha256Hex(originalBytes), RebuiltSha256 = Sha256Hex(rebuiltBytes),

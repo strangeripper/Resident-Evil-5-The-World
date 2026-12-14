@@ -30,6 +30,12 @@ internal sealed class EnemyCatalogForm : Form
     private readonly CheckBox _random = new() { Text = "Usual look (as on the game's own maps)", AutoSize = true, Padding = new Padding(8, 5, 0, 0) };
     private readonly CheckBox _allModes = new() { Text = "Also add to the other Mercenaries modes (No Mercy, Reunion)", AutoSize = true, Padding = new Padding(8, 8, 0, 0) };
     private readonly Button _add = new() { Text = "Add to map (at the start)", AutoSize = true, Height = 32 };
+    private readonly ToolTip _addTip = new();
+    private readonly Label _why = new() { AutoSize = true, MaximumSize = new Size(420, 0), ForeColor = SystemColors.GrayText, Padding = new Padding(8, 8, 0, 0), Visible = false };
+    private const string StoryTipText = "Story maps bring their enemies in through scripted events. Enemies you add get the editor's own " +
+        "trigger around them (a light blue box, about 12 m across), so they appear when the player walks into it. Drag the box's " +
+        "corners or sides to stretch it. Undo with Ctrl+Z.";
+    private const string AddTipText = "Adds one of these enemies to the map you have open, in the current game mode. It is there when the match starts. Undo with Ctrl+Z.";
     private readonly Button _apply = new() { Text = "Give selected enemies this skin", AutoSize = true, Height = 32 };
     private readonly Button _rename = new() { Text = "Name it…", AutoSize = true, Height = 32 };
     private readonly System.Windows.Forms.Timer _spin = new() { Interval = 33 };
@@ -57,7 +63,7 @@ internal sealed class EnemyCatalogForm : Form
         _add.Click += (_, _) => { if (_unit is not null) _cb.Add(_unit, ChosenSkin()); UpdateButtons(); };
         _apply.Click += (_, _) => { if (_unit is not null) _cb.ApplySkin(_unit, ChosenSkin()); };
         _rename.Click += (_, _) => Rename();
-        new ToolTip().SetToolTip(_add, "Adds one of these enemies to the map you have open, in the current game mode. It is there when the match starts. Undo with Ctrl+Z.");
+        _addTip.SetToolTip(_add, AddTipText);
         new ToolTip().SetToolTip(_apply, "Selected enemies of this type get the skin shown here.");
         new ToolTip().SetToolTip(_random, "Keeps the skin setting this enemy type has in the game: for townsfolk that means a different look each time.");
 
@@ -66,7 +72,7 @@ internal sealed class EnemyCatalogForm : Form
         var skinBar = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 40, Padding = new Padding(6, 4, 0, 0) };
         skinBar.Controls.AddRange([new Label { Text = "Skin:", AutoSize = true, Padding = new Padding(0, 7, 2, 0) }, _prev, _skinLabel, _next, _random]);
         var actions = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 76, Padding = new Padding(6, 4, 0, 0) };
-        actions.Controls.AddRange([_add, _apply, _rename, _allModes]);
+        actions.Controls.AddRange([_add, _apply, _rename, _allModes, _why]);
         _allModes.Checked = _settings.AddToAllModes;
         _allModes.CheckedChanged += (_, _) => { _settings.AddToAllModes = _allModes.Checked; _settings.Save(); };
         new ToolTip().SetToolTip(_allModes, "Each mode keeps its own enemies and items. With this on, one click puts the enemy into every Mercenaries mode of this map.");
@@ -96,10 +102,13 @@ internal sealed class EnemyCatalogForm : Form
         _list.BeginUpdate();
         _list.Items.Clear(); _list.Groups.Clear();
         string mode = _cb.ModeName();
+        // Story maps have no start list: an added enemy copies a nearby one and comes in with it (AddEnemyCommand.StoryCandidates).
+        bool story = _cb.Stage() is { } stg && !Core.Editing.AddEnemyCommand.HasStartTable(stg, _cb.Variant());
+        string where = story ? "On this map" : $"On this map ({mode})"; // story maps have one layout, no mode name
         var groups = new Dictionary<EnemyCatalog.Group, ListViewGroup>
         {
-            [EnemyCatalog.Group.BossOnThisMap] = new($"Bosses on this map ({mode})"),
-            [EnemyCatalog.Group.OnThisMap] = new($"On this map ({mode}): can be added"),
+            [EnemyCatalog.Group.BossOnThisMap] = new($"Bosses o{where[1..]}"),
+            [EnemyCatalog.Group.OnThisMap] = new($"{where}: can be added"),
             [EnemyCatalog.Group.Addable] = new("From other maps: can be added too"),
             [EnemyCatalog.Group.NewKind] = new("From other maps, new kind of record (not tested in game yet)"),
             [EnemyCatalog.Group.Other] = new("Other enemies and characters (preview only: this map has no matching record)"),
@@ -166,7 +175,13 @@ internal sealed class EnemyCatalogForm : Form
         var st = _cb.Stage();
         bool canAdd = st is not null && _unit is not null && Core.Editing.AddEnemyCommand.CanAdd(st, _cb.Variant(), _unit);
         _add.Enabled = canAdd;
-        _add.Text = st is null ? "Add to map (open a map first)" : canAdd ? $"Add to map ({_cb.ModeName()}, at the start)" : "Can't be added to this map";
+        bool story = st is not null && !Core.Editing.AddEnemyCommand.HasStartTable(st, _cb.Variant());
+        _allModes.Visible = !story;
+        string? why = st is not null && _unit is not null && !canAdd && Core.Editing.StoryHelp.IsStory(_cb.Variant()) ? Core.Editing.StoryHelp.WhyNoEnemy(st, _unit) : null;
+        _add.Text = st is null ? "Add to map (open a map first)" : !canAdd ? "Can't be added to this map" : story ? "Add to map (appears when the player walks up)" : $"Add to map ({_cb.ModeName()}, at the start)";
+        _addTip.SetToolTip(_add, why ?? (story ? StoryTipText : AddTipText));
+        _why.Text = why ?? "";
+        _why.Visible = why is not null;
         var sel = _cb.SelectedEnemies();
         _apply.Enabled = _unit is not null && _skins.Count > 0 && !_random.Checked && sel.Count > 0 && sel.All(e => e.UnitClass.Equals(_unit, StringComparison.OrdinalIgnoreCase));
     }

@@ -46,7 +46,7 @@ internal sealed class PropCatalogForm : Form
         var left = new Panel { Dock = DockStyle.Left, Width = 390 };
         left.Controls.Add(_list); left.Controls.Add(_filter);
         var actions = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 76, Padding = new Padding(6, 4, 0, 0) };
-        actions.Controls.AddRange([_add, _rename, _allModes]);
+        actions.Controls.AddRange([_add, _rename, _allModes, _why]);
         _allModes.Checked = _settings.AddToAllModes;
         _allModes.CheckedChanged += (_, _) => { _settings.AddToAllModes = _allModes.Checked; _settings.Save(); };
         new ToolTip().SetToolTip(_allModes, "Each mode keeps its own enemies and items. With this on, one click puts the prop into every Mercenaries mode of this map.");
@@ -108,12 +108,18 @@ internal sealed class PropCatalogForm : Form
         UpdateButtons();
     }
 
+    private readonly Label _why = new() { AutoSize = true, MaximumSize = new Size(420, 0), ForeColor = SystemColors.GrayText, Padding = new Padding(8, 8, 0, 0), Visible = false };
+
     private void UpdateButtons()
     {
         var st = _cb.Stage();
         bool can = st is not null && _unit is not null && AddPropCommand.CanAdd(st, _cb.Variant(), _unit);
         _add.Enabled = can;
-        _add.Text = st is null ? "Add to map (open a map first)" : can ? $"Add to map ({_cb.ModeName()})"
+        bool story = st is not null && Core.Editing.StoryHelp.IsStory(_cb.Variant());
+        string? why = st is not null && _unit is not null && !can && story ? Core.Editing.StoryHelp.WhyNoProp(st, _unit) : null;
+        _why.Text = why ?? ""; _why.Visible = why is not null;
+        _allModes.Visible = !story;
+        _add.Text = st is null ? "Add to map (open a map first)" : can ? story ? "Add to map (there from the start)" : $"Add to map ({_cb.ModeName()})"
                     : _unit is not null && PropCatalog.CrashesGame(_unit) ? "Crashes the game: can't be added" : "Can't be added to this map";
     }
 

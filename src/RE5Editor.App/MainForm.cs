@@ -123,6 +123,17 @@ internal sealed class MainForm : Form
         _viewport.SelectionChanged += OnViewportSelection;
         _viewport.ShortcutHandler = RunMenuShortcut;
         _viewport.DragCompleted += OnDragCompleted;
+        _viewport.StoryTriggerResized += (a, c, s) =>
+        {
+            try
+            {
+                _commands.Execute(new SetAreaBoxCommand(a, c, s, a.FloorY, a.Height));
+                Log.Write($"Trigger {a.Fsms.FirstOrDefault()} is now {s.X / 100:0.#} × {s.Y / 100:0.#} m. The enemies in it appear when the player walks into it. Ctrl+Z undoes it.");
+                WarnTriggerOverStart(a);
+            }
+            catch (ArgumentException ex) { Log.Write(ex.Message); }
+            RefreshInspector();
+        };
         _viewport.ContextRequested += (pt, ent, ground) => Guard(() => ShowViewportMenu(pt, ent, ground));
         _viewport.HoverChanged += ShowHoverLabel;
         _search.KeyDown += (_, e) =>
@@ -487,7 +498,8 @@ internal sealed class MainForm : Form
         _variantBox.DropDownWidth = LogicalToDeviceUnits(260);
         _variantBox.SelectedIndexChanged += (_, _) =>
         {
-            if (_variantBox.SelectedItem is VariantItem { Id: var v } && v != _variant) { _variant = v; SelectEntities([], true); RebuildTree(); UpdateDensity(); _viewport.Invalidate(); }
+            if (_variantBox.SelectedItem is VariantItem { Id: var v } && v != _variant) { _variant = v; SelectEntities([], true); RebuildTree(); UpdateDensity(); _viewport.Invalidate();
+                if (_stage is not null && RE5Editor.Core.Editing.StoryHelp.IsStory(v)) Log.Write(RE5Editor.Core.Editing.StoryHelp.Summary(_stage)); }
         };
         _toolbar.Items.AddRange(
         [
@@ -795,7 +807,7 @@ internal sealed class MainForm : Form
         }
         Big("Show me how (5 minutes)", "Make your first mod step by step: add an enemy, try it in the game", ShowGuide);
         Big("Edit a Mercenaries map", "Enemies, waves, items, start point and fog on the 8 Mercenaries maps", ShowMercPicker);
-        Big("Edit a story map", "Pick a chapter and area with the game's own pictures (experimental)", ShowStoryPicker);
+        Big("Edit a story map", "Add, move and change enemies, items and props in any chapter (experimental)", ShowStoryPicker);
         Big("Open a mod I downloaded", "A .zip or a map .arc from a mod: look at it, change it, install it", OpenModMapDialog);
         Big("Make a mod with many maps", "One mod for the whole game or the maps you pick", NewWorkspace);
         Big("Open my saved work", "A saved mod (.re5mod) or project", () =>
@@ -844,7 +856,8 @@ internal sealed class MainForm : Form
             Log.Write($"After picking Reunion from the menu: {_variant}");
         }
         Log.Detail($"Variant shown: {_variantBox.SelectedItem} (variants: {string.Join(", ", _variantBox.Items.Cast<object>())})");
-        var e = _stage!.Entities.First(x => x.Variant == _variant && x.Kind == EntityKind.Enemy);
+        // Maps without enemies (s312) select the first placement of any kind instead.
+        var e = _stage!.Entities.FirstOrDefault(x => x.Variant == _variant && x.Kind == EntityKind.Enemy) ?? _stage.Entities.FirstOrDefault(x => x.Variant == _variant);
         await Task.Delay(500);
         Log.Detail("camera " + _viewport.CameraDescription);
         using (var b = _viewport.CaptureImage()) b.Save(png.Replace(".png", "_vp_overview.png"));
@@ -852,8 +865,7 @@ internal sealed class MainForm : Form
         using (var b = _viewport.CaptureImage()) b.Save(png.Replace(".png", "_vp_geometry.png"));
         _hiddenKinds.Clear();
         Snap(png.Replace(".png", "_overview.png"));
-        SelectEntities([e], true);
-        _viewport.FocusSelection();
+        if (e is not null) { SelectEntities([e], true); _viewport.FocusSelection(); }
         await Task.Delay(800);
         using (var b = _viewport.CaptureImage()) b.Save(png.Replace(".png", "_vp_selected.png"));
         Snap(png);
@@ -915,6 +927,29 @@ internal sealed class MainForm : Form
             BuildMod();
             Log.Write("Recipes combined build: " + _buildStatus);
             _assumeYes = false;
+        }
+        if (_args.Contains("--story-trigger-check") && _stage is not null)
+        {
+            // Story map: add a Gatling gun Majini, show its trigger box, stretch the box by its +x side handle.
+            var e0 = _stage.Entities.FirstOrDefault(x => x.Variant == _variant && x.Kind == EntityKind.Enemy);
+            var at = e0 is not null ? e0.Position + new Vector3(400, 0, 0) : _stage.PlayerStarts!.Starts[0].Position + new Vector3(0, 0, -1500);
+            Log.Write($"Story trigger check: enemies on the map {(e0 is null ? "none" : "yes")}; Gatling gun Majini can be added: {RE5Editor.Core.Editing.AddEnemyCommand.CanAdd(_stage, _variant, "uEm23")}");
+            var cmd = RE5Editor.Core.Editing.AddEnemyCommand.Create(_stage, _variant, "uEm23", RE5Editor.Core.Editing.AddEnemyCommand.RandomSkin, at);
+            _commands.Execute(cmd);
+            SelectEntities([cmd.Created!], true);
+            var trig = _stage.StoryTriggerOf(cmd.Created!);
+            Log.Write($"Story trigger: {trig?.Label} {(trig is null ? "" : AreaText(trig))}; drawn {_viewport.StoryTriggers?.Count ?? 0}; inspector rows {string.Join(", ", _props.Rows.Cast<DataGridViewRow>().Where(r => r.Tag is string t && t.StartsWith("area:")).Select(r => r.Cells[0].Value))}");
+            _viewport.FocusPoint(at - new Vector3(0, -1500, 1500)); await Task.Delay(1500);
+            Snap(png.Replace(".png", "_trigger.png"));
+            if (trig is not null)
+            {
+                bool ok = _viewport.SelfTestStretch(trig, 5, new Vector3(trig.Max.X + 800, trig.FloorY, trig.Center.Y));
+                await Task.Delay(800);
+                Log.Write($"Story trigger stretched by its side handle: {ok}; now {AreaText(trig)}");
+                Snap(png.Replace(".png", "_trigger_stretched.png"));
+                _commands.Undo();
+                Log.Write($"Story trigger after undo: {AreaText(trig)}");
+            }
         }
         if (_args.Contains("--qol-check"))
         {
@@ -2533,6 +2568,9 @@ internal sealed class MainForm : Form
                 var st = StageDocument.Open(path, stageId);
                 _templates ??= new EnemyTemplateLibrary(game.ArchiveDir);
                 st.ExternalTemplate = _templates.Find;
+                st.StoryScriptTemplate = _templates.StoryScript;
+                st.StoryLayoutTemplate = _templates.StoryLayout;
+                st.StoryAreaScriptTemplate = _templates.StoryAreaScript;
                 long t0 = sw.ElapsedMilliseconds;
                 report("Building the scenery", 30);
                 var ms = st.LoadGeometry();
@@ -2605,6 +2643,7 @@ internal sealed class MainForm : Form
             _viewport.Refresh();
             Log.Detail($"Open timing: set-up {tg - tset} ms, first frame {sw.ElapsedMilliseconds - tg} ms");
             Log.Write($"Opened {MapLabel(stageId)} in {sw.ElapsedMilliseconds / 1000.0:0.0} s.");
+            if (RE5Editor.Core.Editing.StoryHelp.IsStory(_variant)) Log.Write(RE5Editor.Core.Editing.StoryHelp.Summary(stage));
             Log.Detail($"{stageId} ({Path.GetFileName(path)}, SHA-256 {stage.ArchiveSha256[..16]}…): {stage.Entities.Count} placements, " +
                       $"{meshes.Count} models, {meshes.Sum(m => m.Triangles.Length / 3):N0} triangles in {sw.ElapsedMilliseconds} ms");
             if (stage.ExcludedModels.Count > 0) Log.Detail("Backdrop models not shown: " + string.Join(", ", stage.ExcludedModels));
@@ -3069,6 +3108,7 @@ internal sealed class MainForm : Form
         var e = sel[0];
         RefreshTransformFields();
         EditableFieldRows(sel);
+        StoryTriggerRows(e);
         if (!_settings.AdvancedMode)
         {
             _inspectorTitle.Text = $"{FriendlyName(e) ?? e.UnitClass}{(e.IsModified ? "  ·  changed" : "")}";
@@ -3097,6 +3137,37 @@ internal sealed class MainForm : Form
             if (f.Def.Type is XfsType.Class or XfsType.ClassRef) { Row(f.Def.Name, $"[{f.Values.Count} object(s)]"); continue; }
             if (FieldCatalog.IsEditableGenerically(f.Def)) continue; // shown above as editable
             Row(f.Def.Name, string.Join(", ", f.Values.Select(v => FormatValue(f.Def.Type, v))));
+        }
+    }
+
+    /// <summary>
+    /// A story trigger over a place the player starts goes off while the map is still loading; in game (2026-12-13) a box
+    /// over the whole map closed the game ("Failed open file ...em2300.mod"). Warn so the box is moved or shrunk.
+    /// </summary>
+    private void WarnTriggerOverStart(TriggerArea? a)
+    {
+        if (a is null || _stage?.PlayerStarts is not { } ps) return;
+        if (ps.Starts.Any(s => a.Contains(s.Position + new Vector3(0, 1, 0))))
+            Log.Write($"Warning: trigger {a.Fsms.FirstOrDefault()} covers a place where the player starts. The game can close while the chapter loads. " +
+                      "Move the enemy away, or drag the box so the start is outside it.");
+    }
+
+    /// <summary>Story maps: the size of the editor's trigger box that sets this added enemy (also stretchable in the view).</summary>
+    private void StoryTriggerRows(PlacedEntity e)
+    {
+        if (_stage?.StoryTriggerOf(e) is not { } a) return;
+        string tip = "The enemy appears when the player walks into this box (the light blue box in the view). Drag its corners or sides " +
+                     "in the view to stretch it, or its centre square to move it. Units: 100 = 1 m.";
+        foreach (var (prop, label, value) in new (string, string, float)[]
+                 { ("w", "Trigger width", a.Size.X), ("d", "Trigger depth", a.Size.Y), ("h", "Trigger height", a.Height),
+                   ("cx", "Trigger centre X", a.Center.X), ("cz", "Trigger centre Z", a.Center.Y), ("y", "Trigger floor Y", a.FloorY) })
+        {
+            int ri = _props.Rows.Add(label + (a.IsModified ? " *" : ""), value.ToString("0.##", CultureInfo.InvariantCulture));
+            var row = _props.Rows[ri];
+            row.Tag = $"area:{a.Id}:{prop}";
+            row.Cells[0].Style = new DataGridViewCellStyle { ForeColor = Theme.Accent };
+            row.Cells[1].Style = new DataGridViewCellStyle { BackColor = Theme.Field, ForeColor = Theme.Text };
+            row.Cells[0].ToolTipText = row.Cells[1].ToolTipText = tip;
         }
     }
 
@@ -3820,7 +3891,10 @@ internal sealed class MainForm : Form
                     Log.Write(cmd.NewKind
                         ? $"{unit} is a new kind of enemy for this map: its kind of record was added to the map file ({e.InfoClass}). Status: {EnemyCatalog.NewKindLabel(unit).Split('(').Last().TrimEnd(')')}. Type data from {_templates?.Log.LastOrDefault(l => l.StartsWith(unit + ":"))?.Split(" from ").LastOrDefault() ?? "another stage"}."
                         : $"{unit} is not on this map: it was made from a {e.OriginalUnitClass} record here, with its type data (health, weapons, looks) from {_templates?.Log.LastOrDefault(l => l.StartsWith(unit + ":"))?.Split(" from ").LastOrDefault() ?? "another stage"}.");
-                Log.Write($"Added {e.DisplayName}{(skin == AddEnemyCommand.RandomSkin ? " (usual look)" : $" in skin {skin + 1}")}{ModesText(modes)}; it is there when the match starts. Ctrl+Z undoes it.");
+                Log.Write(cmd.JoinsWith is not null
+                    ? $"Added {e.DisplayName}{(skin == AddEnemyCommand.RandomSkin ? " (usual look)" : $" in skin {skin + 1}")}. It appears when the player walks into its trigger, the light blue box around it. Drag the box corners or sides to stretch it. Ctrl+Z undoes it."
+                    : $"Added {e.DisplayName}{(skin == AddEnemyCommand.RandomSkin ? " (usual look)" : $" in skin {skin + 1}")}{ModesText(modes)}; it is there when the match starts. Ctrl+Z undoes it.");
+                WarnTriggerOverStart(_stage!.StoryTriggerOf(e));
             }
             return cmd.Created;
         }
@@ -4068,7 +4142,9 @@ internal sealed class MainForm : Form
 
     private void UpdateTriggerAreas()
     {
-        _viewport.TriggerAreas = _triggers.Where(t => t.Variant == _variant).ToList();
+        // The editor's own story-map triggers are drawn on their own, with stretch handles, and only on story maps.
+        _viewport.TriggerAreas = _triggers.Where(t => t.Variant == _variant && _stage?.IsStoryTrigger(t) != true).ToList();
+        _viewport.StoryTriggers = _stage is not null && _variant == "(root)" ? _stage.StoryTriggers.ToList() : null;
         _viewport.HighlightFsm = _group?.FsmName;
         _viewport.Invalidate();
     }

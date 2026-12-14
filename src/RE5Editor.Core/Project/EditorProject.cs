@@ -71,6 +71,10 @@ public sealed class AddedEntity
     public required string SourceId { get; set; }
     /// <summary>Listed only in the start table (StartEmSet) of its game mode (Enemy Catalogue, Remix bosses at the start).</summary>
     public bool IntoStart { get; set; }
+    /// <summary>Story map: the copy is listed only in the editor's own script (StageDocument.StorySlot).</summary>
+    public bool IntoStory { get; set; }
+    /// <summary>Story map: the editor script (axis_setNN) the copy is in, so copies sharing a trigger box share it again.</summary>
+    public string? StoryScript { get; set; }
     /// <summary>Takes over every spawn record of this record (boss replaced by a type of another record kind, "Enemies from another map").</summary>
     public string? ReplacesId { get; set; }
     /// <summary>A record of a kind the map did not have: type and set-info class, type data from another stage.</summary>
@@ -148,6 +152,7 @@ public sealed class EditorProject
     public void CaptureFrom(StageDocument stage)
     {
         var infoOf = stage.Entities.ToDictionary(e => e.Id, e => e.InfoClass);
+        if (stage.StoryDonor is { } donor) infoOf[donor.Id] = donor.InfoClass;
         Added = stage.Entities.Where(e => e.IsAdded)
             .Select(e =>
             {
@@ -155,6 +160,8 @@ public sealed class EditorProject
                 return new AddedEntity
                 {
                     NewId = e.Id, SourceId = e.DuplicatedFrom!, IntoStart = e.TookSpawnsFrom is null && e.SpawnRefs is [{ IsStart: true }],
+                    IntoStory = e.TookSpawnsFrom is null && e.SpawnRefs is [{ } sr] && stage.IsStoryScript(sr.Fsm),
+                    StoryScript = stage.StoryScriptOf(e),
                     ReplacesId = e.TookSpawnsFrom, ImportUnit = imported ? e.OriginalUnitClass : null, ImportInfoClass = imported ? e.InfoClass : null,
                 };
             }).ToList();
@@ -179,7 +186,8 @@ public sealed class EditorProject
             FogStart = ls.FogStart, FogEnd = ls.FogEnd, FogColor = [ls.FogColor.X, ls.FogColor.Y, ls.FogColor.Z, ls.FogColor.W],
             LightScale = ls.LightScale, BloomScale = ls.BloomScale, AmbientScale = ls.AmbientScale,
         } : null;
-        Areas = stage.TriggerAreas.Where(a => a.IsModified).Select(a => new AreaOverride
+        // A story trigger box is saved only while it still starts an added enemy.
+        Areas = stage.TriggerAreas.Where(a => a.IsModified && (!stage.IsStoryTrigger(a) || stage.StoryTriggers.Contains(a))).Select(a => new AreaOverride
         {
             Id = a.Id, Center = [a.Center.X, a.Center.Y], Size = [a.Size.X, a.Size.Y], FloorY = a.FloorY, Height = a.Height,
         }).ToList();
@@ -205,6 +213,8 @@ public sealed class EditorProject
         foreach (var a in Added)
         {
             var src = stage.Entities.FirstOrDefault(e => e.Id == a.SourceId);
+            if (src is null && a.IntoStory && stage.CanMakeStoryDonor && stage.EnsureStoryDonor() is { } sd && sd.Id == a.SourceId) src = sd;
+            if (src is null && stage.StoryDonor?.Id == a.SourceId) src = stage.StoryDonor;
             if (src is null) { problems.Add($"Cannot duplicate {a.SourceId}: not found."); continue; }
             if (a.ReplacesId is not null)
             {
@@ -216,12 +226,13 @@ public sealed class EditorProject
                 if (copy.Id != a.NewId) problems.Add($"Copy of {a.SourceId} became {copy.Id}, project expects {a.NewId}.");
                 continue;
             }
-            var start = a.IntoStart ? stage.Entities.Where(e => e.Variant == src.Variant).SelectMany(e => e.SpawnRefs).FirstOrDefault(r => r.IsStart) : null;
-            if (a.IntoStart && start is null) problems.Add($"{a.NewId}: no start table in {src.Variant}; copied with its source's spawn tables.");
+            var start = a.IntoStory ? stage.StorySlot(Overrides.FirstOrDefault(o => o.Id == a.NewId) is { } ov ? new Vector3(ov.Position[0], ov.Position[1], ov.Position[2]) : src.Position, a.StoryScript) : a.IntoStart ? stage.Entities.Where(e => e.Variant == src.Variant).SelectMany(e => e.SpawnRefs).FirstOrDefault(r => r.IsStart) : null;
+            if (a.IntoStart && start is null && a.ImportUnit is null) problems.Add($"{a.NewId}: no start table in {src.Variant}; copied with its source's spawn tables.");
             if (a.ImportUnit is { } iu && a.ImportInfoClass is { } ic)
             {
-                if (start is null || stage.ExternalTemplate?.Invoke(iu, ic) is not { } foreign) { problems.Add($"{a.NewId}: {iu} type data or start table not found; not added."); continue; }
-                var imp = stage.ImportInto(src, start, iu, ic, foreign);
+                if (stage.ExternalTemplate?.Invoke(iu, ic) is not { } foreign) { problems.Add($"{a.NewId}: {iu} type data not found; not added."); continue; }
+                // Story maps have no start table: the copy keeps the donor's event tables (AddEnemyCommand, story maps).
+                var imp = start is null ? stage.ImportWithTables(src, iu, ic, foreign) : stage.ImportInto(src, start, iu, ic, foreign);
                 if (imp.Id != a.NewId) problems.Add($"{iu} became {imp.Id}, project expects {a.NewId}.");
                 continue;
             }

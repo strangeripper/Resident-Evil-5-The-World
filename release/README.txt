@@ -1,4 +1,4 @@
-RESIDENT EVIL 5 THE WORLD  -  version 1.0
+RESIDENT EVIL 5 THE WORLD  -  version 1.0.1
 A map and enemy editor for Resident Evil 5 on PC (Steam / Gold Edition).
 
 Change enemies, waves, items, start points, fog and light on the Mercenaries
@@ -22,6 +22,16 @@ START
    in about 5 minutes.
 
 
+
+NEW IN 1.0.1
+- Add enemies, items and props on story maps. Added enemies appear when you
+  walk into the light blue box around them; drag its corners or sides to make
+  it bigger or smaller. Items and props are there from the start.
+- Opening a story map tells you what you can add there. If an Add button is
+  off, the reason is shown under it.
+- A few story maps have no enemies, items or props of their own (for example
+  5-1 Underground Garden has no enemies). The game ignores that kind when added
+  there, so the editor leaves it off.
 THINGS YOU CAN DO
 - Add any enemy from the game to a map, pick its look, move it, turn it
 - Change enemy health (one-hit enemies, tougher enemies...)

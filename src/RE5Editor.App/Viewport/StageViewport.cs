@@ -174,6 +174,17 @@ internal sealed class StageViewport : UserControl
 
     /// <summary>Scenario trigger areas of the current variant (wire boxes); null hides them.</summary>
     public IReadOnlyList<TriggerArea>? TriggerAreas { get; set; }
+    /// <summary>
+    /// Story maps only: the trigger boxes of the editor's own scripts (enemies added there appear when the player walks
+    /// in). Always drawn, with handles: drag a corner or a side to stretch, the centre square to move.
+    /// </summary>
+    public IReadOnlyList<TriggerArea>? StoryTriggers { get; set; }
+    /// <summary>A story trigger box was stretched or moved by its handles: new centre and size in x/z.</summary>
+    public event Action<TriggerArea, System.Numerics.Vector2, System.Numerics.Vector2>? StoryTriggerResized;
+    private TriggerArea? _boxArea, _boxHoverArea;
+    private int _boxHandle = -1, _boxHoverHandle = -1;
+    private Vector2 _boxMin, _boxMax, _boxStartHit;
+    private System.Numerics.Vector2 _boxStartMin, _boxStartMax;
     public bool ShowTriggerAreas { get; set; }
     /// <summary>FSM whose activation areas are drawn highlighted (the selected spawn group's FSM).</summary>
     public string? HighlightFsm { get; set; }
@@ -314,6 +325,114 @@ internal sealed class StageViewport : UserControl
                 lines.Add(o + new Vector3(0, 2, 0), p + new Vector3(0, 2, 0), ghost);
             }
         }
+    }
+
+    // Handles 0..3 corners (min/min, max/min, max/max, min/max in x/z), 4..7 sides (-z, +x, +z, -x), 8 centre.
+    private static Vector2 HandleXz(Vector2 mn, Vector2 mx, int h) => h switch
+    {
+        0 => mn, 1 => new(mx.X, mn.Y), 2 => mx, 3 => new(mn.X, mx.Y),
+        4 => new((mn.X + mx.X) / 2, mn.Y), 5 => new(mx.X, (mn.Y + mx.Y) / 2), 6 => new((mn.X + mx.X) / 2, mx.Y), 7 => new(mn.X, (mn.Y + mx.Y) / 2),
+        _ => (mn + mx) / 2,
+    };
+
+    private (Vector2 Min, Vector2 Max) BoxRect(TriggerArea a) =>
+        a == _boxArea ? (_boxMin, _boxMax) : (new Vector2(a.Min.X, a.Min.Y), new Vector2(a.Max.X, a.Max.Y));
+
+    private void DrawStoryTriggers(LineBatch lines)
+    {
+        if (StoryTriggers is null) return;
+        foreach (var a in StoryTriggers)
+        {
+            var (mn, mx) = BoxRect(a);
+            float y0 = a.FloorY, y1 = a.FloorY + a.Height;
+            var col = a == _boxArea ? new Vector4(1f, 1f, 0.3f, 1) : new Vector4(0.2f, 0.9f, 1f, 0.95f);
+            var c = new[] { HandleXz(mn, mx, 0), HandleXz(mn, mx, 1), HandleXz(mn, mx, 2), HandleXz(mn, mx, 3) };
+            for (int i = 0; i < 4; i++)
+            {
+                int j = (i + 1) % 4;
+                lines.Add(new(c[i].X, y0, c[i].Y), new(c[j].X, y0, c[j].Y), col);
+                lines.Add(new(c[i].X, y1, c[i].Y), new(c[j].X, y1, c[j].Y), col);
+                lines.Add(new(c[i].X, y0, c[i].Y), new(c[i].X, y1, c[i].Y), col);
+            }
+            for (int h = 0; h < 9; h++)
+            {
+                var p = HandleXz(mn, mx, h);
+                var w = new Vector3(p.X, y0, p.Y);
+                float s = _cam.ScreenScale(w) * (h == 8 ? 0.06f : 0.04f);
+                var hc = (a == _boxHoverArea && h == _boxHoverHandle) || (a == _boxArea && h == _boxHandle) ? new Vector4(1, 1, 0.3f, 1) : col;
+                var q = new[] { w + new Vector3(-s, 0, -s), w + new Vector3(s, 0, -s), w + new Vector3(s, 0, s), w + new Vector3(-s, 0, s) };
+                for (int i = 0; i < 4; i++) lines.Add(q[i], q[(i + 1) % 4], hc);
+                if (h == 8) { lines.Add(q[0], q[2], hc); lines.Add(q[1], q[3], hc); }
+            }
+        }
+    }
+
+    private (TriggerArea? Area, int Handle) HitStoryTrigger(int x, int y)
+    {
+        if (StoryTriggers is null) return (null, -1);
+        TriggerArea? best = null; int bh = -1; float bd = 12;
+        foreach (var a in StoryTriggers)
+        {
+            var (mn, mx) = BoxRect(a);
+            for (int h = 0; h < 9; h++)
+            {
+                var p = HandleXz(mn, mx, h);
+                if (!_cam.Project(new Vector3(p.X, a.FloorY, p.Y), _gl.Width, _gl.Height, out var px)) continue;
+                float d = (px - new Vector2(x, y)).Length;
+                if (d < bd) { bd = d; best = a; bh = h; }
+            }
+        }
+        return (best, bh);
+    }
+
+    private void BeginBoxDrag(TriggerArea a, int h, int x, int y)
+    {
+        var (o, d) = _cam.Ray(x, y, _gl.Width, _gl.Height);
+        if (!RayPlaneY(o, d, a.FloorY, out var hit)) return;
+        _boxArea = a; _boxHandle = h; _boxStartHit = hit.Xz;
+        _boxStartMin = a.Min; _boxStartMax = a.Max;
+        _boxMin = new(a.Min.X, a.Min.Y); _boxMax = new(a.Max.X, a.Max.Y);
+    }
+
+    private void UpdateBoxDrag(int x, int y)
+    {
+        var a = _boxArea!;
+        var (o, d) = _cam.Ray(x, y, _gl.Width, _gl.Height);
+        if (!RayPlaneY(o, d, a.FloorY, out var hit)) return;
+        var delta = hit.Xz - _boxStartHit;
+        delta = new(Snap(delta.X, GridSnap), Snap(delta.Y, GridSnap));
+        Vector2 mn = new(_boxStartMin.X, _boxStartMin.Y), mx = new(_boxStartMax.X, _boxStartMax.Y);
+        const float MinSize = 100;
+        bool left = _boxHandle is 0 or 3 or 7, right = _boxHandle is 1 or 2 or 5, near = _boxHandle is 0 or 1 or 4, far = _boxHandle is 2 or 3 or 6;
+        if (_boxHandle == 8) { mn += delta; mx += delta; }
+        if (left) mn.X = Math.Min(mn.X + delta.X, mx.X - MinSize);
+        if (right) mx.X = Math.Max(mx.X + delta.X, mn.X + MinSize);
+        if (near) mn.Y = Math.Min(mn.Y + delta.Y, mx.Y - MinSize);
+        if (far) mx.Y = Math.Max(mx.Y + delta.Y, mn.Y + MinSize);
+        _boxMin = mn; _boxMax = mx;
+        _gl.Invalidate();
+    }
+
+    /// <summary>Self-check: drags handle <paramref name="h"/> of a story trigger to the screen point of <paramref name="to"/>, through the mouse code path.</summary>
+    public bool SelfTestStretch(TriggerArea a, int h, NVec3 to)
+    {
+        var p = HandleXz(new(a.Min.X, a.Min.Y), new(a.Max.X, a.Max.Y), h);
+        if (!_cam.Project(new Vector3(p.X, a.FloorY, p.Y), _gl.Width, _gl.Height, out var from) || !_cam.Project(ToTk(to), _gl.Width, _gl.Height, out var dest)) return false;
+        if (HitStoryTrigger((int)from.X, (int)from.Y) is not ({ } hitA, var hitH) || hitA != a || hitH != h) return false;
+        BeginBoxDrag(a, h, (int)from.X, (int)from.Y);
+        UpdateBoxDrag((int)dest.X, (int)dest.Y);
+        EndBoxDrag();
+        return true;
+    }
+
+    private void EndBoxDrag()
+    {
+        var a = _boxArea!;
+        _boxArea = null; _boxHandle = -1;
+        var size = new System.Numerics.Vector2(_boxMax.X - _boxMin.X, _boxMax.Y - _boxMin.Y);
+        var centre = new System.Numerics.Vector2((_boxMin.X + _boxMax.X) / 2, (_boxMin.Y + _boxMax.Y) / 2);
+        if (centre != a.Center || size != a.Size) StoryTriggerResized?.Invoke(a, centre, size);
+        _gl.Invalidate();
     }
 
     private void DrawTriggerAreas(LineBatch lines)
@@ -900,6 +1019,15 @@ internal sealed class StageViewport : UserControl
         _lines!.Use();
         _lines.Set("uViewProj", vp);
         lines.Draw();
+        if (StoryTriggers is { Count: > 0 })
+        {
+            // Drawn through walls so the handles can always be grabbed.
+            GL.Disable(EnableCap.DepthTest);
+            lines.Clear();
+            DrawStoryTriggers(lines);
+            lines.Draw();
+            GL.Enable(EnableCap.DepthTest);
+        }
 
         if (Selection.Count > 0) DrawGizmo(vp);
         if (_boxSelecting) DrawBox(w, h);
@@ -1185,6 +1313,11 @@ internal sealed class StageViewport : UserControl
             var h = HitGizmo(e.X, e.Y);
             if (h != GizmoHandle.None) { BeginDrag(h, e.X, e.Y); return; }
         }
+        if ((ModifierKeys & (Keys.Shift | Keys.Control)) == 0 && HitStoryTrigger(e.X, e.Y) is ({ } sa, var sh))
+        {
+            BeginBoxDrag(sa, sh, e.X, e.Y);
+            if (_boxArea is not null) return;
+        }
         if (_placeHandler is { } place && (ModifierKeys & (Keys.Shift | Keys.Control)) == 0)
         {
             var (po, pd) = _cam.Ray(e.X, e.Y, _gl.Width, _gl.Height);
@@ -1212,6 +1345,7 @@ internal sealed class StageViewport : UserControl
         {
             _orbiting = false;
             if (_drag != GizmoHandle.None) EndDrag();
+            if (_boxArea is not null) EndBoxDrag();
             if (_boxSelecting) { _boxSelecting = false; BoxSelect(_boxStart, e.Location, (ModifierKeys & Keys.Control) != 0); }
         }
         _gl.Invalidate();
@@ -1239,7 +1373,17 @@ internal sealed class StageViewport : UserControl
             _gl.Invalidate(); return;
         }
         if (_drag != GizmoHandle.None) { UpdateDrag(e.X, e.Y); return; }
+        if (_boxArea is not null) { UpdateBoxDrag(e.X, e.Y); return; }
         if (_boxSelecting) { _gl.Invalidate(); return; }
+        {
+            var (ha, hh) = HitStoryTrigger(e.X, e.Y);
+            if (ha != _boxHoverArea || hh != _boxHoverHandle)
+            {
+                _boxHoverArea = ha; _boxHoverHandle = hh;
+                _gl.Cursor = ha is null ? Cursors.Default : hh == 8 ? Cursors.SizeAll : hh is 4 or 6 ? Cursors.SizeNS : hh is 5 or 7 ? Cursors.SizeWE : hh is 0 or 2 ? Cursors.SizeNESW : Cursors.SizeNWSE;
+                _gl.Invalidate();
+            }
+        }
         if (Selection.Count > 0)
         {
             var h = HitGizmo(e.X, e.Y);

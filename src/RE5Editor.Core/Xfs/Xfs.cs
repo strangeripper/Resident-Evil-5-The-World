@@ -197,8 +197,9 @@ public sealed class XfsDocument
     {
         int i = _classes.FindIndex(c => c.Hash == def.Hash);
         if (i >= 0) return i;
-        if (def.Properties.Any(p => p.Type is XfsType.Class or XfsType.ClassRef))
-            throw new XfsFormatException($"Class 0x{def.Hash:X8} holds objects; only classes of plain values can be added.");
+        // Classes holding objects are fine (2026-12-14): a property definition names no class (BuildSchema writes name, type,
+        // attribute and size, matching every game file), and each nested object stores its own class index in the data, which
+        // the caller sets to this file's index (StageDocument.Rehome adds the nested classes too).
         _classes.Add(def);
         return _classes.Count - 1;
     }
